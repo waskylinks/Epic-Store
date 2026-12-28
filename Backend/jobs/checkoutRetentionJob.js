@@ -3,66 +3,19 @@
  *
  * Three-pass data lifecycle management for the Checkout collection.
  *
- *  Pass 1 — WARM PRUNE (90–365 days)
- *    Strips expensive sub-arrays from documents that are old enough to no
- *    longer need full recovery campaign data, but not yet old enough to
- *    archive. Uses $unset in batches so the hot collection stays lean.
- *    Fields removed: abandonment.recoveryInteractions,
- *                    abandonment.recoveryCartSnapshot,
- *                    abandonment.lastRecoveryToken,
- *                    abandonment.lastRecoveryTokenId,
- *                    stepsCompleted
- *    Fields preserved: all boolean flags, pricing totals, conversion outcome,
- *                      analytics.source, createdAt, userId, email.
- *    These are the only fields read by getCheckoutAbandonmentStats() and
- *    getReAbandonmentAnalytics() so no aggregation query is broken.
+ *  Pass 1 - Warm prune: strips large recovery sub-arrays from checkouts older
+ *           than warmTierDays and newer than coldTierDays. Scalar fields used by
+ *           analytics queries are preserved.
+ *  Pass 2 - Cold archive: copies checkouts older than coldTierDays into
+ *           checkouts_archive, then deletes only those confirmed present in the
+ *           archive, and expires their open RecoveryEmail records.
+ *  Pass 3 - Hard delete (production only): removes non-converted archive
+ *           documents archived more than hardDeleteYears ago. Converted records
+ *           are left for manual review.
  *
- *  Pass 2 — COLD ARCHIVE (365+ days)
- *    Moves qualifying checkouts from the hot collection to checkouts_archive.
- *    Always inserts into the archive BEFORE deleting from the hot collection.
- *    A partial run (server crash between insert and delete) leaves duplicates
- *    in the archive which the next run's ordered:false insertMany silently
- *    skips via the unique index. The hot collection is only deleted after the
- *    archive insert count is confirmed.
+ * Required ordering: recoveryEmail.maxAgeDays < warmTierDays < coldTierDays.
  *
- *    COORDINATION — resolveLinkedRecoveryEmails():
- *    After each successful batch delete from the hot collection, the IDs of
- *    deleted checkouts are passed to resolveLinkedRecoveryEmails(). This helper
- *    transitions any RecoveryEmail records linked to those checkouts that are
- *    still in an active/resolvable outcome (pending, sent, clicked, exhausted)
- *    directly to 'expired'. This prevents RecoveryEmail records from being
- *    permanently stuck in an active state after their checkout is archived.
- *    The recoveryEmailRetentionJob orphan pass is a monthly safety net for
- *    anything that slips through, but this inline call handles the common case
- *    immediately at archive time.
- *
- *  Pass 3 — HARD DELETE (7+ years in archive)
- *    Removes documents from checkouts_archive that exceed the compliance
- *    retention floor. Runs ONLY in production to prevent accidental data loss
- *    in development/staging.
- *
- * Security notes:
- *   - No user-supplied input of any kind enters this job.
- *   - All cutoff dates are computed server-side from env config.
- *   - deleteMany operations are scoped to age + status guards so converted
- *     (financial) checkouts require an explicit isConverted filter before
- *     they can be archived. They are never deleted from the archive during
- *     the hard-delete pass unless they exceed 7 years AND are not converted.
- *     Converted checkouts older than 7 years are logged as skipped for
- *     manual review.
- *   - Cache invalidation is called directly at the end — not via Mongoose
- *     hooks — because deleteMany does not trigger pre/post save hooks.
- *   - resolveLinkedRecoveryEmails errors are caught and counted but never
- *     abort the archive batch — checkout archiving is the primary concern.
- *
- * Returns:
- *   {
- *     pruned:      number,   // warm-tier: docs with arrays stripped
- *     archived:    number,   // cold-tier: docs moved to archive
- *     hardDeleted: number,   // archive: docs purged after 7 years
- *     errors:      number,   // total non-fatal errors across all passes
- *     skipped:     number,   // docs skipped (converted, protected, duplicates)
- *   }
+ * Returns { pruned, archived, hardDeleted, errors, skipped }.
  */
 
 import cron          from 'node-cron';
@@ -78,11 +31,7 @@ let cronJob = null;
 // CONSTANTS
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Fields stripped during warm-tier pruning.
-// Chosen because: (a) they are the largest sub-arrays in the document,
-// (b) they are only needed during the active recovery campaign window
-// (max 7 days per cronConfig), and (c) no analytics aggregation query
-// reads them — all stats queries operate on top-level scalar fields.
+// Fields stripped during warm-tier pruning (only needed during the recovery window)
 const WARM_PRUNE_UNSET = {
   'abandonment.recoveryInteractions':    '',
   'abandonment.recoveryCartSnapshot':    '',
@@ -91,8 +40,7 @@ const WARM_PRUNE_UNSET = {
   stepsCompleted:                        '',
 };
 
-// Minimal projection for archive documents — only fields defined in
-// CheckoutArchive schema. Any field not listed here is intentionally excluded.
+// Only fields defined in the CheckoutArchive schema
 const ARCHIVE_PROJECTION = {
   _id:                              1,
   user:                             1,
@@ -115,28 +63,14 @@ const ARCHIVE_PROJECTION = {
   updatedAt:                        1,
 };
 
-// Outcomes that can be safely transitioned to 'expired' when their checkout
-// is archived. Mirrors RESOLVABLE_OUTCOMES in recoveryEmailRetentionJob.
-// Defined here independently to avoid cross-job imports.
-// converted and organic are intentionally excluded — absolute terminals.
-// re_abandoned and failed are already terminal — no transition needed.
-// expired is already the target — no transition needed.
+// RecoveryEmail outcomes that may move to 'expired' when a checkout is archived
 const RECOVERY_RESOLVABLE_OUTCOMES = ['pending', 'sent', 'clicked', 'exhausted'];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * mapToArchive
- * Projects a lean checkout document into the CheckoutArchive schema shape.
- * This is the ONLY function that writes to CheckoutArchive — enforcing the
- * minimal-footprint invariant at a single point.
- *
- * @param {Object} doc     — lean checkout document
- * @param {string} runId   — current job run ID for traceability
- * @returns {Object}       — CheckoutArchive-compatible document
- */
+/** Projects a lean checkout document into the CheckoutArchive shape. */
 function mapToArchive(doc, runId) {
   return {
     _id:               doc._id,
@@ -163,11 +97,7 @@ function mapToArchive(doc, runId) {
   };
 }
 
-/**
- * invalidateCaches
- * Fired once at the end of a run that modified data.
- * Does not throw — cache invalidation failure must never fail the job.
- */
+/** Cache invalidation failure must never fail the job. */
 async function invalidateCaches() {
   try {
     await Promise.all([
@@ -184,35 +114,9 @@ async function invalidateCaches() {
 }
 
 /**
- * resolveLinkedRecoveryEmails
- *
- * Transitions RecoveryEmail records linked to a set of just-archived
- * checkout IDs from any resolvable outcome to 'expired'.
- *
- * Called inline after each successful cold-archive batch delete so that
- * RecoveryEmail records do not get permanently stuck in an active state
- * after their checkout has been removed from the hot collection.
- *
- * Design decisions:
- *   - Uses direct $set updateMany rather than loading individual documents
- *     and calling _resolveOutcome(). This is intentional: loading each
- *     RecoveryEmail document, calling the method, and saving would be
- *     N separate save() calls per batch — too expensive for a job already
- *     doing heavy I/O. The outcome filter in the query ($in RESOLVABLE_OUTCOMES)
- *     acts as the priority ladder at the database level — converted, organic,
- *     re_abandoned, failed, and expired records are excluded by the filter,
- *     exactly mirroring _resolveOutcome's guards without needing to load docs.
- *   - Errors are caught and counted but never rethrown — checkout archiving
- *     is the primary responsibility of this job. A recovery email resolution
- *     failure is non-fatal and will be caught by the monthly
- *     recoveryEmailRetentionJob orphan pass.
- *   - Does not import from recoveryEmailService to avoid circular dependency:
- *     checkout-model → recoveryEmailService → checkout-model.
- *   - Does not import RecoveryEmail model at module level to keep the
- *     import footprint of this file clean. Dynamic import is used instead.
- *
- * @param {ObjectId[]} checkoutIds  — IDs of checkouts just deleted from hot collection
- * @param {Object}     results      — job results object (errors counter mutated in place)
+ * Expires open RecoveryEmail records for archived checkouts. Non-fatal: the
+ * monthly recoveryEmailRetentionJob catches anything missed. The model is
+ * imported dynamically to avoid a circular dependency.
  */
 async function resolveLinkedRecoveryEmails(checkoutIds, results) {
   if (!checkoutIds || checkoutIds.length === 0) return;
@@ -223,10 +127,6 @@ async function resolveLinkedRecoveryEmails(checkoutIds, results) {
     const { modifiedCount } = await RecoveryEmail.updateMany(
       {
         checkout: { $in: checkoutIds },
-        // Priority ladder enforced at query level — mirrors _resolveOutcome guards.
-        // Excludes: converted, organic (absolute terminal),
-        //           re_abandoned, failed (terminal — no transition needed),
-        //           expired (already target state).
         outcome:  { $in: RECOVERY_RESOLVABLE_OUTCOMES },
       },
       {
@@ -250,12 +150,34 @@ async function resolveLinkedRecoveryEmails(checkoutIds, results) {
       '[CheckoutRetention] resolveLinkedRecoveryEmails failed:',
       err.message
     );
-    // Non-fatal — recoveryEmailRetentionJob orphan pass will catch these monthly
   }
 }
 
+/**
+ * Deletes from the hot collection only the checkouts confirmed present in the
+ * archive. Returns the confirmed IDs.
+ */
+async function deleteArchived(ids, extraFilter, results) {
+  const confirmed = await CheckoutArchive.distinct('_id', { _id: { $in: ids } });
+
+  if (confirmed.length < ids.length) {
+    results.errors++;
+    console.error(
+      `[CheckoutRetention] ${ids.length - confirmed.length} checkout(s) missing from archive; kept`
+    );
+  }
+
+  const { deletedCount } = await Checkout.deleteMany({
+    ...extraFilter,
+    _id: { $in: confirmed },
+  });
+  results.archived += deletedCount;
+
+  return confirmed;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// PASS 1 — WARM PRUNE
+// PASS 1 - WARM PRUNE
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function runWarmPrune(results, { warmTierDays, coldTierDays, batchSize }) {
@@ -263,13 +185,11 @@ async function runWarmPrune(results, { warmTierDays, coldTierDays, batchSize }) 
   const coldCutoff = new Date(Date.now() - coldTierDays * 24 * 60 * 60 * 1000);
 
   console.log(
-    `[CheckoutRetention] Pass 1 (warm prune): targeting ${warmTierDays}–${coldTierDays} day docs` +
-    ` | window: ${coldCutoff.toISOString()} → ${warmCutoff.toISOString()}`
+    `[CheckoutRetention] Pass 1 (warm prune): targeting ${warmTierDays}-${coldTierDays} day docs` +
+    ` | window: ${coldCutoff.toISOString()} to ${warmCutoff.toISOString()}`
   );
 
-  // Guard: only prune docs that still have at least one of the target arrays.
-  // This makes the operation idempotent — re-running after a partial failure
-  // won't touch already-pruned documents.
+  // Only documents that still have a target field, so re-runs are idempotent
   const filter = {
     createdAt: { $gte: coldCutoff, $lt: warmCutoff },
     $or: [
@@ -290,7 +210,6 @@ async function runWarmPrune(results, { warmTierDays, coldTierDays, batchSize }) 
     const batchFilter = { ...filter };
     if (lastId) batchFilter._id = { $gt: lastId };
 
-    // Fetch only _id fields — the $unset doesn't need document bodies
     const batch = await Checkout.find(batchFilter, { _id: 1 })
       .sort({ _id: 1 })
       .limit(batchSize)
@@ -324,32 +243,16 @@ async function runWarmPrune(results, { warmTierDays, coldTierDays, batchSize }) 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PASS 2 — COLD ARCHIVE
+// PASS 2 - COLD ARCHIVE
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function runColdArchive(results, { coldTierDays, archiveBatchSize, runId }) {
-  const coldCutoff = new Date(Date.now() - coldTierDays * 24 * 60 * 60 * 1000);
-
-  console.log(
-    `[CheckoutRetention] Pass 2 (cold archive): targeting docs older than ${coldTierDays} days` +
-    ` | cutoff: ${coldCutoff.toISOString()}`
-  );
-
-  const filter = {
-    createdAt: { $lt: coldCutoff },
-    // Exclude converted checkouts from bulk archive — they need an explicit
-    // converted guard to prevent financial record loss. They are handled in
-    // a separate guarded pass below.
-    'conversion.isConverted': false,
-  };
-
+/** Archives matching checkouts in batches. Returns the number of batches. */
+async function archiveMatching(filter, deleteGuard, label, results, { archiveBatchSize, runId }) {
   let lastId  = null;
   let hasMore = true;
   let batches = 0;
 
   while (hasMore) {
-    batches++;
-
     const batchFilter = { ...filter };
     if (lastId) batchFilter._id = { $gt: lastId };
 
@@ -358,161 +261,78 @@ async function runColdArchive(results, { coldTierDays, archiveBatchSize, runId }
       .limit(archiveBatchSize)
       .lean();
 
-    if (docs.length === 0) { hasMore = false; break; }
+    if (docs.length === 0) break;
 
-    lastId = docs[docs.length - 1]._id;
+    batches++;
+    lastId  = docs[docs.length - 1]._id;
+    hasMore = docs.length === archiveBatchSize;
 
-    const archiveDocs = docs.map((d) => mapToArchive(d, runId));
-    const ids         = docs.map((d) => d._id);
-
-    // ── INSERT BEFORE DELETE — the core safety invariant ──────────────────
-    let insertResult;
     try {
-      insertResult = await CheckoutArchive.archiveCheckouts(archiveDocs);
-    } catch (err) {
-      // If insert throws (not a duplicate-key partial error), skip delete
-      // for this batch entirely. Documents remain in the hot collection
-      // and will be retried on the next run.
-      results.errors++;
-      console.error(
-        `[CheckoutRetention] Archive insert failed for batch ${batches}:`,
-        err.message
+      // Insert before delete: the core safety invariant
+      const insertResult = await CheckoutArchive.archiveCheckouts(
+        docs.map((d) => mapToArchive(d, runId))
       );
-      if (docs.length < archiveBatchSize) hasMore = false;
-      await new Promise((resolve) => setImmediate(resolve));
-      continue;
+      results.skipped += insertResult.duplicates ?? 0;
+
+      const deletedIds = await deleteArchived(docs.map((d) => d._id), deleteGuard, results);
+      await resolveLinkedRecoveryEmails(deletedIds, results);
+    } catch (err) {
+      // Documents stay in the hot collection and are retried next run
+      results.errors++;
+      console.error(`[CheckoutRetention] ${label} batch ${batches} failed:`, err.message);
     }
 
-    results.skipped += insertResult.duplicates ?? 0;
-
-    // Only delete documents that were confirmed inserted (or already archived)
-    if (insertResult.inserted > 0 || (insertResult.duplicates ?? 0) > 0) {
-      let deletedIds = [];
-      try {
-        const { deletedCount } = await Checkout.deleteMany({ _id: { $in: ids } });
-        results.archived += deletedCount;
-        // Track which IDs were actually deleted for the recovery email coordination
-        deletedIds = ids;
-      } catch (err) {
-        results.errors++;
-        console.error(
-          `[CheckoutRetention] Hot-collection delete failed for batch ${batches}:`,
-          err.message
-        );
-        // Documents remain in hot collection — safe, will retry next run
-        // Skip recovery email resolution for this batch since delete failed
-      }
-
-      // ── COORDINATION: resolve linked RecoveryEmail records ─────────────
-      // Only called when the hot-collection delete succeeded (deletedIds populated).
-      // Errors inside this helper are caught and counted but never abort the batch.
-      if (deletedIds.length > 0) {
-        await resolveLinkedRecoveryEmails(deletedIds, results);
-      }
-    }
-
-    if (docs.length < archiveBatchSize) hasMore = false;
     await new Promise((resolve) => setImmediate(resolve));
   }
 
-  // ── Converted checkout archive (guarded) ──────────────────────────────────
-  // Converted checkouts are archived separately with an explicit isConverted
-  // filter as an additional safety guard. They are never deleted from the hot
-  // collection without this explicit check.
-  const convertedFilter = {
-    createdAt:               { $lt: coldCutoff },
-    'conversion.isConverted': true,
-    'conversion.orderId':     { $exists: true, $ne: null },
-  };
+  return batches;
+}
 
-  let convertedLastId  = null;
-  let convertedHasMore = true;
-  let convertedBatches = 0;
+async function runColdArchive(results, options) {
+  const coldCutoff = new Date(Date.now() - options.coldTierDays * 24 * 60 * 60 * 1000);
 
-  while (convertedHasMore) {
-    convertedBatches++;
+  console.log(
+    `[CheckoutRetention] Pass 2 (cold archive): targeting docs older than ${options.coldTierDays} days` +
+    ` | cutoff: ${coldCutoff.toISOString()}`
+  );
 
-    const batchFilter = { ...convertedFilter };
-    if (convertedLastId) batchFilter._id = { $gt: convertedLastId };
+  const unconvertedBatches = await archiveMatching(
+    { createdAt: { $lt: coldCutoff }, 'conversion.isConverted': false },
+    { 'conversion.isConverted': false },
+    'Archive',
+    results,
+    options
+  );
 
-    const docs = await Checkout.find(batchFilter, ARCHIVE_PROJECTION)
-      .sort({ _id: 1 })
-      .limit(archiveBatchSize)
-      .lean();
-
-    if (docs.length === 0) { convertedHasMore = false; break; }
-
-    convertedLastId = docs[docs.length - 1]._id;
-
-    const archiveDocs = docs.map((d) => mapToArchive(d, runId));
-    const ids         = docs.map((d) => d._id);
-
-    let insertResult;
-    try {
-      insertResult = await CheckoutArchive.archiveCheckouts(archiveDocs);
-    } catch (err) {
-      results.errors++;
-      console.error(
-        `[CheckoutRetention] Converted archive insert failed batch ${convertedBatches}:`,
-        err.message
-      );
-      if (docs.length < archiveBatchSize) convertedHasMore = false;
-      await new Promise((resolve) => setImmediate(resolve));
-      continue;
-    }
-
-    results.skipped += insertResult.duplicates ?? 0;
-
-    if (insertResult.inserted > 0 || (insertResult.duplicates ?? 0) > 0) {
-      let deletedIds = [];
-      try {
-        // Extra guard: re-verify isConverted on each ID before deleting
-        const { deletedCount } = await Checkout.deleteMany({
-          _id:                     { $in: ids },
-          'conversion.isConverted': true,
-        });
-        results.archived += deletedCount;
-        deletedIds = ids;
-      } catch (err) {
-        results.errors++;
-        console.error(
-          `[CheckoutRetention] Converted delete failed batch ${convertedBatches}:`,
-          err.message
-        );
-      }
-
-      // ── COORDINATION: resolve linked RecoveryEmail records ─────────────
-      // Converted checkouts will have RecoveryEmail records in 'converted'
-      // or 'organic' outcome — resolveLinkedRecoveryEmails excludes those via
-      // the RECOVERY_RESOLVABLE_OUTCOMES filter, so this call is a safe no-op
-      // for most converted checkout batches. It catches edge cases where the
-      // RecoveryEmail outcome wasn't properly synced at conversion time.
-      if (deletedIds.length > 0) {
-        await resolveLinkedRecoveryEmails(deletedIds, results);
-      }
-    }
-
-    if (docs.length < archiveBatchSize) convertedHasMore = false;
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  // Converted checkouts are archived separately and require an order ID
+  const convertedBatches = await archiveMatching(
+    {
+      createdAt:                { $lt: coldCutoff },
+      'conversion.isConverted': true,
+      'conversion.orderId':     { $exists: true, $ne: null },
+    },
+    { 'conversion.isConverted': true },
+    'Converted archive',
+    results,
+    options
+  );
 
   console.log(
     `[CheckoutRetention] Pass 2 complete:` +
     ` archived=${results.archived}` +
     ` | skipped(dups)=${results.skipped}` +
-    ` | batches=${batches + convertedBatches}` +
+    ` | batches=${unconvertedBatches + convertedBatches}` +
     ` | errors=${results.errors}`
   );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PASS 3 — HARD DELETE (archive collection, 7+ years)
+// PASS 3 - HARD DELETE (archive collection)
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function runHardDelete(results, { hardDeleteYears, archiveBatchSize }) {
-  // Hard delete only runs in production — never in dev or staging
   if (process.env.NODE_ENV !== 'production') {
-    console.log('[CheckoutRetention] Pass 3 skipped — hard delete only runs in production');
+    console.log('[CheckoutRetention] Pass 3 skipped: hard delete only runs in production');
     return;
   }
 
@@ -531,9 +351,6 @@ async function runHardDelete(results, { hardDeleteYears, archiveBatchSize }) {
     ` ${hardDeleteYears} years | cutoff: ${cutoff.toISOString()}`
   );
 
-  // Hard delete only non-converted records by default.
-  // Converted checkouts older than 7 years are logged for manual review —
-  // financial records may have external dependencies (tax filings, order history).
   const convertedCount = await CheckoutArchive.countDocuments({
     archivedAt:  { $lt: cutoff },
     isConverted: true,
@@ -547,7 +364,6 @@ async function runHardDelete(results, { hardDeleteYears, archiveBatchSize }) {
     results.skipped += convertedCount;
   }
 
-  // Batch delete non-converted records only
   let lastId  = null;
   let hasMore = true;
   let batches = 0;
@@ -606,9 +422,18 @@ export async function runCheckoutRetention() {
     batchSize,
     archiveBatchSize,
   } = cronConfig.checkoutRetention;
+  const { maxAgeDays } = cronConfig.recoveryEmail;
+
+  // Refuse to run with tiers that would archive carts still being recovered
+  if (!(warmTierDays > maxAgeDays && coldTierDays > warmTierDays)) {
+    throw new Error(
+      `[CheckoutRetention] Unsafe config: need recovery maxAge (${maxAgeDays})` +
+      ` < warm (${warmTierDays}) < cold (${coldTierDays})`
+    );
+  }
 
   const start = Date.now();
-  console.log(`[CheckoutRetention] Starting — ${new Date().toISOString()}`);
+  console.log(`[CheckoutRetention] Starting: ${new Date().toISOString()}`);
 
   const results = {
     pruned:      0,
@@ -618,8 +443,7 @@ export async function runCheckoutRetention() {
     skipped:     0,
   };
 
-  // runId is generated here so it can be stamped onto archive documents
-  // for traceability. It mirrors the format used by runCronJob.js.
+  // Stamped onto archive documents for traceability
   const runId = `checkout_retention_${Date.now()}`;
 
   try {
@@ -650,7 +474,7 @@ export async function runCheckoutRetention() {
 
   const elapsedMs = Date.now() - start;
   console.log(
-    `[CheckoutRetention] Done in ${elapsedMs}ms —` +
+    `[CheckoutRetention] Done in ${elapsedMs}ms:` +
     ` pruned=${results.pruned}` +
     ` | archived=${results.archived}` +
     ` | hardDeleted=${results.hardDeleted}` +
@@ -670,7 +494,7 @@ export function startCheckoutRetentionJob() {
 
   if (!cron.validate(cronExpression)) {
     console.error(
-      `[CheckoutRetention] Invalid cron expression: "${cronExpression}" — job not started`
+      `[CheckoutRetention] Invalid cron expression: "${cronExpression}". Job not started`
     );
     return;
   }

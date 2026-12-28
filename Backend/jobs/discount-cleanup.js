@@ -1,5 +1,4 @@
-
-
+import 'dotenv/config';
 import mongoose          from 'mongoose';
 import cron              from 'node-cron';
 import Discount          from '../models/discount-model.js';
@@ -13,9 +12,9 @@ import { cronConfig }    from '../config/cronConfig.js';
 
 export async function runCleanup() {
   const start = Date.now();
-  console.log(`[DiscountCleanup] Starting — ${new Date().toISOString()}`);
+  console.log(`[DiscountCleanup] Starting: ${new Date().toISOString()}`);
 
-  // Step 1: flip active → expired for anything past validUntil
+  // Step 1: flip active to expired for anything past validUntil
   const expired = await Discount.bulkExpireStale();
   console.log(`[DiscountCleanup] Marked ${expired} discount(s) as expired`);
 
@@ -44,7 +43,7 @@ export async function runCleanup() {
 
   const elapsed = Date.now() - start;
   console.log(
-    `[DiscountCleanup] Done in ${elapsed}ms — ` +
+    `[DiscountCleanup] Done in ${elapsed}ms: ` +
     `expired: ${expired}, deleted (unused only): ${deleted}, analyticsDeleted: ${analyticsDeleted}`
   );
 
@@ -73,18 +72,18 @@ export function startDiscountCleanupJob() {
     { timezone: cronConfig.global.timezone }
   );
 
-  console.log(`[DiscountCleanup] Job scheduled — cron: "${expr}"`);
+  console.log(`[DiscountCleanup] Job scheduled, cron: "${expr}"`);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // B) STANDALONE SCRIPT ENTRY POINT
-// Run: node jobs/discount-cleanup.js
+// Run from Backend/: node jobs/discount-cleanup.js
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function runStandalone() {
-  const uri = process.env.MONGODB_URI;
+  const uri = process.env.MONGO_URI;
   if (!uri) {
-    console.error('[DiscountCleanup] MONGODB_URI is not set');
+    console.error('[DiscountCleanup] MONGO_URI is not set');
     process.exit(1);
   }
 
@@ -95,7 +94,7 @@ async function runStandalone() {
     await runCleanup();
 
     await mongoose.disconnect();
-    console.log('[DiscountCleanup] Disconnected — exiting');
+    console.log('[DiscountCleanup] Disconnected, exiting');
     process.exit(0);
   } catch (err) {
     console.error('[DiscountCleanup] Fatal error:', err);

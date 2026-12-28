@@ -1,27 +1,14 @@
 /**
  * backend/jobs/analyticsQueue.js
  *
- * Phase 6 — Event Queue & Retry System
+ * Event queue and retry system for GA4, Meta CAPI and BigQuery.
  *
- * FIX: allSucceeded evaluation hardened.
- *   Previously: ga4Done = ga4.success && (ga4.skipped || !ga4.error)
- *   Problem: when ga4.success=true and ga4.skipped=false and ga4.error=null,
- *   `!ga4.error` is true so ga4Done is true — correct. But when ga4.success=false
- *   (e.g. null order passed to sendGA4Purchase), ga4Done is false, allSucceeded
- *   is false, event goes to failed, retries indefinitely.
- *
- *   The correct logic: an event is "done" on a platform when it either
- *   succeeded or was intentionally skipped. Error presence is already
- *   encoded in success=false — checking !error redundantly after checking
- *   success adds no safety and breaks the skipped=true path.
- *
- *   New: ga4Done  = platforms.ga4.success  || platforms.ga4.skipped
- *        metaDone = platforms.meta.success || platforms.meta.skipped
- *
- *   BigQuery is excluded from allSucceeded — BQ failure is always non-fatal.
- *   Free-tier BQ returns "Streaming insert is not allowed" — this is now
- *   detected and the result is coerced to skipped=true so it never pollutes
- *   the failed/dead_letter counts.
+ * - An event is done on a platform when it succeeded or was intentionally skipped.
+ * - Platforms that already succeeded are not re-sent on retry.
+ * - BigQuery is best-effort and never blocks completion. The free-tier streaming
+ *   restriction is recorded as a skip.
+ * - Assumes a single server instance: events left in 'processing' by a previous
+ *   process are re-queued on the first sweep.
  */
 
 import AnalyticsEvent from '../models/AnalyticsEvent.js';
@@ -72,18 +59,6 @@ export const getNextRetryDelay = (attempts) =>
 
 // ─── BIGQUERY SKIP DETECTOR ───────────────────────────────────────────────────
 
-/**
- * isBigQueryFreeTierError
- *
- * Detects the BigQuery free-tier streaming restriction error so it can be
- * treated as a skip rather than a failure. Without this, every event in a
- * free-tier environment fails permanently because BQ blocks streaming inserts,
- * which makes allSucceeded false, which keeps events in failed state retrying
- * until dead_letter — even when GA4 and Meta both succeeded.
- *
- * This is purely a configuration limitation, not a data or logic error.
- * The correct signal is skipped=true, not failed.
- */
 const isBigQueryFreeTierError = (error) => {
   if (!error) return false;
   const msg = typeof error === 'string' ? error : error?.message || '';
@@ -93,114 +68,127 @@ const isBigQueryFreeTierError = (error) => {
 
 // ─── PLATFORM DISPATCHER ──────────────────────────────────────────────────────
 
-const dispatchToPlatforms = async (event) => {
+const sendToGA4 = async (event) => {
   const { eventType, payload } = event;
 
   const order   = payload?.order   ?? null;
-  const user    = payload?.user    ?? null;
   const product = payload?.product ?? null;
   const context = payload?.context ?? payload ?? {};
 
-  const ga4Promise = (async () => {
-    switch (eventType) {
-      case 'purchase':
-        if (!order) {
-          console.warn(`[AnalyticsQueue] Skipping GA4 purchase — no order in payload for eventId: ${event.eventId}`);
-          return { success: true, skipped: true, reason: 'no_order_in_payload' };
-        }
-        return sendGA4Purchase(order, context);
+  switch (eventType) {
+    case 'purchase':
+      if (!order) {
+        console.warn(`[AnalyticsQueue] Skipping GA4 purchase: no order in payload for eventId: ${event.eventId}`);
+        return { success: true, skipped: true, reason: 'no_order_in_payload' };
+      }
+      return sendGA4Purchase(order, context);
 
-      case 'begin_checkout':
-      case 'checkout_step': {
-        const resolvedStep = payload.step || context.step || 'shipping_info';
+    case 'begin_checkout':
+    case 'checkout_step': {
+      const resolvedStep = payload.step || context.step || 'shipping_info';
+      if (!payload.checkout) {
+        return { success: true, skipped: true, reason: 'no_checkout_in_payload' };
+      }
+      return sendGA4CheckoutStep(resolvedStep, payload.checkout, context);
+    }
+
+    case 'login':
+      return sendGA4Login(payload.method || 'email', context);
+
+    case 'sign_up':
+    case 'email_verified':
+      return sendGA4SignUp(payload.method || 'email', context);
+
+    case 'refund':
+      if (!order) return { success: true, skipped: true, reason: 'no_order_in_payload' };
+      return sendGA4Refund(order, payload.refundAmount, context);
+
+    case 'add_to_wishlist':
+      return product
+        ? sendGA4AddToWishlist(product, context)
+        : { success: true, skipped: true, reason: 'no_product_in_payload' };
+
+    default:
+      return { success: true, skipped: true, reason: 'no_ga4_mapping' };
+  }
+};
+
+const sendToMeta = async (event) => {
+  const { eventType, payload } = event;
+
+  const order   = payload?.order ?? null;
+  const user    = payload?.user  ?? null;
+  const context = payload?.context ?? payload ?? {};
+
+  switch (eventType) {
+    case 'purchase':
+      if (!order || !user) {
+        console.warn(`[AnalyticsQueue] Skipping Meta purchase: missing order or user for eventId: ${event.eventId}`);
+        return { success: true, skipped: true, reason: 'no_order_or_user_in_payload' };
+      }
+      return sendMetaPurchase(order, user, context);
+
+    case 'begin_checkout':
+      if (!payload.checkout || !user) {
+        return { success: true, skipped: true, reason: 'no_checkout_or_user_in_payload' };
+      }
+      return sendMetaInitiateCheckout(payload.checkout, user, context);
+
+    case 'checkout_step': {
+      const resolvedStep = payload.step || context.step || null;
+      if (resolvedStep === 'payment_selection') {
         if (!payload.checkout) {
           return { success: true, skipped: true, reason: 'no_checkout_in_payload' };
         }
-        return sendGA4CheckoutStep(resolvedStep, payload.checkout, context);
+        return sendMetaAddPaymentInfo(payload.checkout, user, context);
       }
-
-      case 'login':
-        return sendGA4Login(payload.method || 'email', context);
-
-      case 'sign_up':
-      case 'email_verified':
-        return sendGA4SignUp(payload.method || 'email', context);
-
-      case 'refund':
-        if (!order) return { success: true, skipped: true, reason: 'no_order_in_payload' };
-        return sendGA4Refund(order, payload.refundAmount, context);
-
-      case 'add_to_wishlist':
-        return product
-          ? sendGA4AddToWishlist(product, context)
-          : { success: true, skipped: true, reason: 'no_product_in_payload' };
-
-      default:
-        return { success: true, skipped: true, reason: 'no_ga4_mapping' };
+      return { success: true, skipped: true, reason: 'no_meta_mapping_for_step' };
     }
-  })();
 
-  const metaPromise = (async () => {
-    switch (eventType) {
-      case 'purchase':
-        if (!order || !user) {
-          console.warn(`[AnalyticsQueue] Skipping Meta purchase — missing order or user for eventId: ${event.eventId}`);
-          return { success: true, skipped: true, reason: 'no_order_or_user_in_payload' };
-        }
-        return sendMetaPurchase(order, user, context);
+    case 'sign_up':
+    case 'email_verified':
+      if (!user) return { success: true, skipped: true, reason: 'no_user_in_payload' };
+      return sendMetaCompleteRegistration(user, context);
 
-      case 'begin_checkout':
-        if (!payload.checkout || !user) {
-          return { success: true, skipped: true, reason: 'no_checkout_or_user_in_payload' };
-        }
-        return sendMetaInitiateCheckout(payload.checkout, user, context);
+    // add_to_wishlist: Meta is fast-path only and never queued
+    default:
+      return { success: true, skipped: true, reason: 'no_meta_mapping' };
+  }
+};
 
-      case 'checkout_step': {
-        const resolvedStep = payload.step || context.step || null;
-        if (resolvedStep === 'payment_selection') {
-          if (!payload.checkout) {
-            return { success: true, skipped: true, reason: 'no_checkout_in_payload' };
-          }
-          return sendMetaAddPaymentInfo(payload.checkout, user, context);
-        }
-        return { success: true, skipped: true, reason: 'no_meta_mapping_for_step' };
-      }
+const normalize = (settled) => {
+  if (settled.status === 'fulfilled') {
+    const value   = settled.value;
+    const success = value?.success !== false;
+    return {
+      success,
+      skipped: value?.skipped === true,
+      // Keep the error when a service resolves with success=false
+      error:   success ? null : String(value?.error?.message || value?.error || value?.reason || 'unknown error'),
+      sentAt:  success ? new Date() : null,
+    };
+  }
+  return {
+    success: false,
+    skipped: false,
+    error:   settled.reason?.message || String(settled.reason),
+    sentAt:  null,
+  };
+};
 
-      case 'sign_up':
-      case 'email_verified':
-        if (!user) return { success: true, skipped: true, reason: 'no_user_in_payload' };
-        return sendMetaCompleteRegistration(user, context);
-
-      // add_to_wishlist: Meta is fast-path only — never queued.
-      default:
-        return { success: true, skipped: true, reason: 'no_meta_mapping' };
-    }
-  })();
-
-  const bqPromise = streamEventToBigQuery(payload);
+const dispatchToPlatforms = async (event) => {
+  // Reuse an earlier success so retries do not duplicate conversions
+  const attempt = async (name, send) => {
+    const previous = event.platforms?.[name];
+    if (previous?.success) return { success: true, skipped: previous.skipped === true };
+    return send();
+  };
 
   const [ga4Result, metaResult, bqResult] = await Promise.allSettled([
-    ga4Promise,
-    metaPromise,
-    bqPromise,
+    attempt('ga4',      () => sendToGA4(event)),
+    attempt('meta',     () => sendToMeta(event)),
+    attempt('bigquery', () => streamEventToBigQuery(event.payload)),
   ]);
-
-  const normalize = (settled) => {
-    if (settled.status === 'fulfilled') {
-      return {
-        success: settled.value?.success !== false,
-        skipped: settled.value?.skipped === true,
-        error:   null,
-        sentAt:  new Date(),
-      };
-    }
-    return {
-      success: false,
-      skipped: false,
-      error:   settled.reason?.message || String(settled.reason),
-      sentAt:  null,
-    };
-  };
 
   const platforms = {
     ga4:      normalize(ga4Result),
@@ -208,19 +196,11 @@ const dispatchToPlatforms = async (event) => {
     bigquery: normalize(bqResult),
   };
 
-  // FIX: Correct allSucceeded logic.
-  // A platform is "done" when it succeeded OR was intentionally skipped.
-  // Previously: success && (skipped || !error) — the !error check was
-  // redundant and broke the evaluation when success=false and skipped=false.
-  // BigQuery is always excluded from allSucceeded — BQ is best-effort.
-  const ga4Done  = platforms.ga4.success  || platforms.ga4.skipped;
-  const metaDone = platforms.meta.success || platforms.meta.skipped;
-  platforms.allSucceeded = ga4Done && metaDone;
-  platforms.allSkipped   = platforms.ga4.skipped && platforms.meta.skipped;
+  platforms.allSucceeded =
+    (platforms.ga4.success  || platforms.ga4.skipped) &&
+    (platforms.meta.success || platforms.meta.skipped);
+  platforms.allSkipped = platforms.ga4.skipped && platforms.meta.skipped;
 
-  // FIX: Treat BigQuery free-tier restriction as a skip, not a failure.
-  // This prevents free-tier development environments from generating
-  // misleading failed/dead_letter counts in the observability dashboard.
   if (!platforms.bigquery.success && isBigQueryFreeTierError(platforms.bigquery.error)) {
     platforms.bigquery.skipped = true;
     platforms.bigquery.success = true;
@@ -238,7 +218,7 @@ export const enqueueAnalyticsEvent = async (eventType, payload) => {
   const eventId = payload.event_id || payload.eventId;
 
   if (!eventId) {
-    throw new Error('[AnalyticsQueue] eventId is required — payload must include event_id');
+    throw new Error('[AnalyticsQueue] eventId is required: payload must include event_id');
   }
 
   const existing = await AnalyticsEvent.findOne({ eventId });
@@ -247,22 +227,39 @@ export const enqueueAnalyticsEvent = async (eventType, payload) => {
     return existing;
   }
 
-  return AnalyticsEvent.create({
-    eventId,
-    eventType,
-    payload,
-    status:      'pending',
-    attempts:    0,
-    maxAttempts: MAX_RETRIES,
-    nextRetryAt: new Date(),
-    priority:    EVENT_PRIORITY[eventType] ?? 5,
-  });
+  try {
+    return await AnalyticsEvent.create({
+      eventId,
+      eventType,
+      payload,
+      status:      'pending',
+      attempts:    0,
+      maxAttempts: MAX_RETRIES,
+      nextRetryAt: new Date(),
+      priority:    EVENT_PRIORITY[eventType] ?? 5,
+    });
+  } catch (err) {
+    // Concurrent enqueue of the same eventId (requires a unique index)
+    if (err.code === 11000) return AnalyticsEvent.findOne({ eventId });
+    throw err;
+  }
 };
 
 // ─── QUEUE WORKER ─────────────────────────────────────────────────────────────
 
-export const processAnalyticsQueue = async () => {
+let isRunning = false;
+let recovered = false;
+
+const sweep = async () => {
   const summary = { processed: 0, succeeded: 0, failed: 0, deadLettered: 0, skipped: 0 };
+
+  if (!recovered) {
+    await AnalyticsEvent.updateMany(
+      { status: 'processing' },
+      { $set: { status: 'failed', nextRetryAt: new Date() } }
+    );
+    recovered = true;
+  }
 
   const events = await AnalyticsEvent.findEligible(CONCURRENCY);
   if (events.length === 0) return summary;
@@ -293,46 +290,31 @@ export const processAnalyticsQueue = async () => {
         });
 
         return platforms.allSkipped ? 'skipped' : 'succeeded';
-
-      } else if (newAttempts >= MAX_RETRIES) {
-        await AnalyticsEvent.findByIdAndUpdate(event._id, {
-          $set: {
-            status:    'dead_letter',
-            attempts:  newAttempts,
-            platforms,
-            lastError: JSON.stringify({
-              ga4:      platforms.ga4.error,
-              meta:     platforms.meta.error,
-              bigquery: platforms.bigquery.error,
-            }),
-          },
-        });
-
-        await sendDeadLetterAlert(event, platforms, newAttempts).catch(err =>
-          console.error('[AnalyticsQueue] Dead-letter Slack alert failed:', err.message)
-        );
-
-        return 'deadLettered';
-
-      } else {
-        const delay = getNextRetryDelay(event.attempts);
-
-        await AnalyticsEvent.findByIdAndUpdate(event._id, {
-          $set: {
-            status:      'failed',
-            attempts:    newAttempts,
-            platforms,
-            nextRetryAt: new Date(Date.now() + delay),
-            lastError: JSON.stringify({
-              ga4:      platforms.ga4.error,
-              meta:     platforms.meta.error,
-              bigquery: platforms.bigquery.error,
-            }),
-          },
-        });
-
-        return 'failed';
       }
+
+      const isDead    = newAttempts >= MAX_RETRIES;
+      const lastError = JSON.stringify({
+        ga4:      platforms.ga4.error,
+        meta:     platforms.meta.error,
+        bigquery: platforms.bigquery.error,
+      });
+
+      await AnalyticsEvent.findByIdAndUpdate(event._id, {
+        $set: {
+          status:   isDead ? 'dead_letter' : 'failed',
+          attempts: newAttempts,
+          platforms,
+          lastError,
+          ...(!isDead && { nextRetryAt: new Date(Date.now() + getNextRetryDelay(event.attempts)) }),
+        },
+      });
+
+      if (!isDead) return 'failed';
+
+      await sendDeadLetterAlert(event, platforms).catch(err =>
+        console.error('[AnalyticsQueue] Dead-letter Slack alert failed:', err.message)
+      );
+      return 'deadLettered';
 
     } catch (unexpectedError) {
       console.error('[AnalyticsQueue] Unexpected error processing event:', {
@@ -341,26 +323,18 @@ export const processAnalyticsQueue = async () => {
         error:     unexpectedError.message,
       });
 
-      if (newAttempts >= MAX_RETRIES) {
-        await AnalyticsEvent.findByIdAndUpdate(event._id, {
-          $set: {
-            status:    'dead_letter',
-            attempts:  newAttempts,
-            lastError: unexpectedError.message,
-          },
-        });
-        return 'deadLettered';
-      } else {
-        await AnalyticsEvent.findByIdAndUpdate(event._id, {
-          $set: {
-            status:      'failed',
-            attempts:    newAttempts,
-            nextRetryAt: new Date(Date.now() + getNextRetryDelay(event.attempts)),
-            lastError:   unexpectedError.message,
-          },
-        });
-        return 'failed';
-      }
+      const isDead = newAttempts >= MAX_RETRIES;
+
+      await AnalyticsEvent.findByIdAndUpdate(event._id, {
+        $set: {
+          status:    isDead ? 'dead_letter' : 'failed',
+          attempts:  newAttempts,
+          lastError: unexpectedError.message,
+          ...(!isDead && { nextRetryAt: new Date(Date.now() + getNextRetryDelay(event.attempts)) }),
+        },
+      });
+
+      return isDead ? 'deadLettered' : 'failed';
     }
   });
 
@@ -369,8 +343,7 @@ export const processAnalyticsQueue = async () => {
   for (const result of results) {
     summary.processed++;
     if (result.status === 'fulfilled') {
-      const bucket = result.value;
-      if (bucket in summary) summary[bucket]++;
+      if (result.value in summary) summary[result.value]++;
     } else {
       summary.failed++;
       console.error('[AnalyticsQueue] Task promise rejected unexpectedly:', result.reason);
@@ -379,6 +352,20 @@ export const processAnalyticsQueue = async () => {
 
   console.debug('[AnalyticsQueue] Sweep complete:', summary);
   return summary;
+};
+
+export const processAnalyticsQueue = async () => {
+  // Skip if the previous sweep is still running
+  if (isRunning) {
+    return { processed: 0, succeeded: 0, failed: 0, deadLettered: 0, skipped: 0 };
+  }
+
+  isRunning = true;
+  try {
+    return await sweep();
+  } finally {
+    isRunning = false;
+  }
 };
 
 // ─── DEAD-LETTER ALERT ────────────────────────────────────────────────────────

@@ -23,9 +23,8 @@ const getCartsEligibleForCron = async () => {
 
   // ── Step 1: Load active RecoveryEmail records ─────────────────────────────
   // ACTIVE_OUTCOMES must exactly match canSend()'s ACTIVE_OUTCOMES.
-  // 're_abandoned' is intentionally excluded from both — once a user
-  // clicks a recovery link and re-abandons, the entire sequence is suppressed.
-  // There is no value in sending further emails after re-abandonment.
+  // 're_abandoned' is intentionally excluded from both: once a user clicks a
+  // recovery link and re-abandons, the entire sequence is suppressed.
   const ACTIVE_OUTCOMES = ['pending', 'sent', 'clicked'];
 
   const activeRecords = await RecoveryEmail.find(
@@ -33,7 +32,8 @@ const getCartsEligibleForCron = async () => {
     { checkout: 1, confirmedAttempts: 1, lastSentAt: 1, pendingAck: 1, outcome: 1 }
   ).lean();
 
-  const existingCheckoutIds = activeRecords.map(r => r.checkout);
+  // Any record, whatever its outcome, means the checkout is not "uncontacted"
+  const existingCheckoutIds = await RecoveryEmail.distinct('checkout');
 
   // ── Step 2: Find uncontacted abandoned checkouts ──────────────────────────
   const firstEmailDelayCutoff = new Date(now - (delayHours[1] ?? 1) * 60 * 60 * 1000);
@@ -85,7 +85,7 @@ const getCartsEligibleForCron = async () => {
       'conversion.isConverted':  false,
       status:                    'abandoned',
     });
-    const excludedByActiveRecord = await Checkout.countDocuments({
+    const excludedByExistingRecord = await Checkout.countDocuments({
       'abandonment.isAbandoned': true,
       'conversion.isConverted':  false,
       status:                    'abandoned',
@@ -110,7 +110,7 @@ const getCartsEligibleForCron = async () => {
     });
     console.log(
       `[RecoveryEmailCron][DEBUG] totalAbandoned=${totalAbandoned}` +
-      ` | excludedByActiveRecord=${excludedByActiveRecord}` +
+      ` | excludedByExistingRecord=${excludedByExistingRecord}` +
       ` | tooRecent(within ${delayHours[1]}h)=${tooRecentCount}` +
       ` | firstEmailDelayCutoff=${firstEmailDelayCutoff.toISOString()}` +
       ` | maxAgeCutoff=${maxAgeCutoff.toISOString()}` +
@@ -220,12 +220,12 @@ async function runRecoveryEmailCron() {
   };
 
   if (isDry) {
-    console.log('[RecoveryEmailCron] DRY RUN MODE — no emails will be sent');
+    console.log('[RecoveryEmailCron] DRY RUN MODE: no emails will be sent');
   }
 
   // ── SEND PASS ─────────────────────────────────────────────────────────────
   // acknowledgeSent() inside sendRecoveryEmail writes 'exhausted' immediately
-  // when the send cap is reached — no separate sweep needed for that.
+  // when the send cap is reached, so no separate sweep is needed for that.
   // Re-abandoned carts are excluded from eligibility at the query level above.
   let eligible = await getCartsEligibleForCron();
   stats.evaluated = eligible.length;
@@ -236,7 +236,7 @@ async function runRecoveryEmailCron() {
     if (eligible.length > maxRun) {
       console.warn(
         `[RecoveryEmailCron] ${eligible.length} eligible carts exceeds cap of ${maxRun}` +
-        ` — processing first ${maxRun}`
+        `; processing first ${maxRun}`
       );
       eligible = eligible.slice(0, maxRun);
     }
@@ -256,20 +256,20 @@ async function runRecoveryEmailCron() {
       try {
         await sendRecoveryEmail(cart.checkoutId, 'cron', { sentBy: 'cron' });
         console.log(
-          `[RecoveryEmailCron] ✓ Sent attempt ${cart.nextAttemptNumber}` +
+          `[RecoveryEmailCron] Sent attempt ${cart.nextAttemptNumber}` +
           ` | checkout=${cart.checkoutId} | email=${cart.email}`
         );
         stats.sent++;
       } catch (err) {
         if (err.code === 'CANNOT_SEND') {
           console.log(
-            `[RecoveryEmailCron] ↷ Skipped | checkout=${cart.checkoutId}` +
+            `[RecoveryEmailCron] Skipped | checkout=${cart.checkoutId}` +
             ` | reason=${err.message}`
           );
           stats.skipped++;
         } else {
           console.error(
-            `[RecoveryEmailCron] ✗ Failed | checkout=${cart.checkoutId}` +
+            `[RecoveryEmailCron] Failed | checkout=${cart.checkoutId}` +
             ` | email=${cart.email} | error=${err.message}`
           );
           stats.failed++;
@@ -279,8 +279,8 @@ async function runRecoveryEmailCron() {
   }
 
   // ── EXPIRED RESOLUTION PASS ───────────────────────────────────────────────
-  // Finds exhausted records where all tokens have elapsed AND user never clicked.
-  // Transitions exhausted → expired (true terminal).
+  // Finds exhausted records where all tokens have elapsed and the user never
+  // clicked, and transitions them from exhausted to expired (terminal).
   if (!isDry) {
     try {
       const { resolved, errors } = await markExpiredRecords();
@@ -304,9 +304,9 @@ async function runRecoveryEmailCron() {
 
   // ── LOG SUMMARY ───────────────────────────────────────────────────────────
   const status =
-    stats.failed > 0 && stats.sent === 0 ? '✗ FULL FAILURE' :
-    stats.failed > 0                      ? '⚠ PARTIAL'      :
-                                            '✓ OK';
+    stats.failed > 0 && stats.sent === 0 ? 'FULL FAILURE' :
+    stats.failed > 0                      ? 'PARTIAL'      :
+                                            'OK';
 
   console.log(
     `[RecoveryEmailCron] ${status}` +
@@ -328,7 +328,7 @@ async function runRecoveryEmailCron() {
 
 export const startRecoveryEmailCron = () => {
   if (!cronConfig.recoveryEmail.enabled) {
-    console.log('[RecoveryEmailCron] Disabled via RECOVERY_CRON_ENABLED=false — not starting');
+    console.log('[RecoveryEmailCron] Disabled via RECOVERY_CRON_ENABLED=false; not starting');
     return;
   }
 
@@ -336,7 +336,7 @@ export const startRecoveryEmailCron = () => {
 
   if (!cron.validate(schedule)) {
     console.error(
-      `[RecoveryEmailCron] Invalid cron schedule: "${schedule}" — job not started`
+      `[RecoveryEmailCron] Invalid cron schedule: "${schedule}". Job not started`
     );
     return;
   }
