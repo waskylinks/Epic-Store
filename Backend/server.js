@@ -2,7 +2,7 @@ import dotenv from 'dotenv';
 dotenv.config({ path: './.env' });
 
 import app          from './app.js';
-import { connectDB, setupGracefulShutdown, getDBStatus } from './Database/database.js';
+import { connectDB, disconnectDB, getDBStatus } from './Database/database.js';
 import { initializeRedis, shutdownRedis, default as redis } from './utils/redis.js';
 import { configureCloudinary } from './utils/cloudinaryUpload.js';
 import { startAllCronJobs, stopAllCronJobs } from './jobs/cronRegistry.js';
@@ -53,19 +53,46 @@ const validateEnvVariables = () => {
   console.log('Environment variables validated');
 };
 
-/* ================= UNCAUGHT EXCEPTIONS ================= */
+/* ================= SHUTDOWN ================= */
+let server;
+let shuttingDown = false;
+
+const shutdown = async (reason, exitCode) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${reason} received. Shutting down...`);
+
+  setTimeout(() => {
+    console.error('Forcing shutdown after timeout');
+    process.exit(1);
+  }, 10000).unref();
+
+  try {
+    stopAllCronJobs();
+    if (server?.listening) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await Promise.allSettled([shutdownRedis(), disconnectDB()]);
+  } catch (error) {
+    console.error('Error during shutdown:', error);
+    exitCode = 1;
+  }
+  process.exit(exitCode);
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+process.on('SIGINT',  () => shutdown('SIGINT', 0));
 process.on('uncaughtException', (err) => {
-  console.error('UNCAUGHT EXCEPTION. Shutting down...');
-  console.error('Error name:', err.name);
-  console.error('Error message:', err.message);
-  console.error('Stack trace:', err.stack);
-  process.exit(1);
+  console.error('Uncaught exception:', err);
+  shutdown('uncaughtException', 1);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason);
+  shutdown('unhandledRejection', 1);
 });
 
 /* ================= START SERVER ================= */
 const startServer = async () => {
-  let server;
-
   try {
     // 1. Validate env
     validateEnvVariables();
@@ -80,36 +107,37 @@ const startServer = async () => {
     // 4. Connect to MongoDB
     await connectDB();
 
-    // 5. Setup graceful shutdown hooks (DB-level)
-    setupGracefulShutdown();
-
-    // 6. Mount API routes (including new cron health route)
+    // 5. Mount API routes (including new cron health route)
     //    Note: mount cronHealthRouter in app.js or here before server.listen()
     //    Example: app.use('/api/v1/admin/cron', cronHealthRouter);
     //    If you mount routes in app.js, import and use it there instead.
 
-    // 7. Initialize BigQuery tables (idempotent, safe on every start).
+    // 6. Initialize BigQuery tables (idempotent, safe on every start).
     //    Runs after MongoDB is confirmed connected so operational DB is ready
     //    before analytics setup begins. A BigQuery failure is non-critical:
     //    it logs a warning and allows the server to continue starting normally.
     //    initializeBigQuerySchema() catches individual table errors internally
     //    so a single table failure does not abort the remaining tables.
-    const bqConfig = await checkBigQueryConfig();
-    if (bqConfig.configured) {
-      await initializeBigQuerySchema();
-      console.log('[BigQuery] Schema initialization complete');
-    } else {
-      console.warn('[BigQuery] Not configured, skipping init. Missing:', bqConfig.missing.join(', '));
+    try {
+      const bqConfig = await checkBigQueryConfig();
+      if (bqConfig.configured) {
+        await initializeBigQuerySchema();
+        console.log('[BigQuery] Schema initialization complete');
+      } else {
+        console.warn('[BigQuery] Not configured, skipping init. Missing:', bqConfig.missing.join(', '));
+      }
+    } catch (error) {
+      console.warn('[BigQuery] Initialization failed, continuing:', error.message);
     }
 
-    // 8. Register all scheduled jobs
+    // 7. Register all scheduled jobs
     //    startAllCronJobs() is async: it seeds CronJobStatus documents
     //    before handing off to each job's start function.
     //    Order is enforced inside cronRegistry.js:
     //      AbandonmentSweep -> DiscountCleanup -> AuditCleanup -> RecoveryEmailCron
     await startAllCronJobs();
 
-    // 9. Start Express server
+    // 8. Start Express server
     const PORT = process.env.PORT || 8000;
     server = app.listen(PORT, () => {
       console.log('\n' + '='.repeat(50));
@@ -142,48 +170,10 @@ const startServer = async () => {
       process.exit(1);
     });
 
-    /* ================= UNHANDLED REJECTIONS ================= */
-    process.on('unhandledRejection', async (err, promise) => {
-      console.error('UNHANDLED REJECTION. Shutting down gracefully...');
-      console.error('Error name:', err.name);
-      console.error('Error message:', err.message);
-      console.error('Promise:', promise);
-
-      if (server) {
-        server.close(async () => {
-          console.log('Server closed gracefully');
-          stopAllCronJobs();
-          await shutdownRedis();
-          process.exit(1);
-        });
-
-        setTimeout(() => {
-          console.error('Forcing shutdown after timeout');
-          process.exit(1);
-        }, 10000);
-      }
-    });
-
-    /* ================= SIGTERM HANDLER ================= */
-    process.on('SIGTERM', async () => {
-      console.log('SIGTERM received. Starting graceful shutdown...');
-      if (server) {
-        // Stop all cron jobs first to prevent new runs starting mid-shutdown
-        stopAllCronJobs();
-
-        server.close(async () => {
-          console.log('Server closed gracefully');
-          await shutdownRedis();
-          process.exit(0);
-        });
-      }
-    });
-
   } catch (error) {
     console.error('Failed to start server:', error.message);
     console.error('Stack trace:', error.stack);
-    if (redis?.isOpen) await shutdownRedis();
-    process.exit(1);
+    await shutdown('Startup failure', 1);
   }
 };
 
