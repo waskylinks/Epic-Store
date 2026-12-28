@@ -38,7 +38,7 @@ const validateEnvVariables = () => {
   const missing = required.filter((key) => !process.env[key]);
 
   if (missing.length > 0) {
-    console.error('❌ Missing required environment variables:');
+    console.error('Missing required environment variables:');
     missing.forEach((key) => console.error(`   - ${key}`));
     process.exit(1);
   }
@@ -46,16 +46,16 @@ const validateEnvVariables = () => {
   // Warn (not exit) about missing cron alert channels
   const cronWarnings = validateCronEnv();
   if (cronWarnings.length > 0) {
-    console.warn('⚠️  Cron alert channel warnings:');
+    console.warn('Cron alert channel warnings:');
     cronWarnings.forEach((w) => console.warn(`   - ${w}`));
   }
 
-  console.log('✅ Environment variables validated');
+  console.log('Environment variables validated');
 };
 
 /* ================= UNCAUGHT EXCEPTIONS ================= */
 process.on('uncaughtException', (err) => {
-  console.error('💥 UNCAUGHT EXCEPTION! Shutting down...');
+  console.error('UNCAUGHT EXCEPTION. Shutting down...');
   console.error('Error name:', err.name);
   console.error('Error message:', err.message);
   console.error('Stack trace:', err.stack);
@@ -67,64 +67,64 @@ const startServer = async () => {
   let server;
 
   try {
-    // 1️⃣ Validate env
+    // 1. Validate env
     validateEnvVariables();
 
-    // 2️⃣ Configure Cloudinary
+    // 2. Configure Cloudinary
     configureCloudinary();
 
-    // 3️⃣ Initialize Redis
+    // 3. Initialize Redis
     await initializeRedis();
-    console.log(`📊 Redis status: ${redis.isOpen ? '✅ Connected' : '❌ Not connected'}`);
+    console.log(`Redis status: ${redis?.isReady ? 'Connected' : 'Not connected'}`);
 
-    // 4️⃣ Connect to MongoDB
+    // 4. Connect to MongoDB
     await connectDB();
 
-    // 5️⃣ Setup graceful shutdown hooks (DB-level)
+    // 5. Setup graceful shutdown hooks (DB-level)
     setupGracefulShutdown();
 
-    // 6️⃣ Mount API routes (including new cron health route)
+    // 6. Mount API routes (including new cron health route)
     //    Note: mount cronHealthRouter in app.js or here before server.listen()
     //    Example: app.use('/api/v1/admin/cron', cronHealthRouter);
     //    If you mount routes in app.js, import and use it there instead.
 
-    // 7️⃣ Initialize BigQuery tables (idempotent — safe on every start).
+    // 7. Initialize BigQuery tables (idempotent, safe on every start).
     //    Runs after MongoDB is confirmed connected so operational DB is ready
-    //    before analytics setup begins. A BigQuery failure is non-critical —
+    //    before analytics setup begins. A BigQuery failure is non-critical:
     //    it logs a warning and allows the server to continue starting normally.
     //    initializeBigQuerySchema() catches individual table errors internally
     //    so a single table failure does not abort the remaining tables.
     const bqConfig = await checkBigQueryConfig();
     if (bqConfig.configured) {
       await initializeBigQuerySchema();
-      console.log('✅ [BigQuery] Schema initialization complete');
+      console.log('[BigQuery] Schema initialization complete');
     } else {
-      console.warn('⚠️  [BigQuery] Not configured — skipping init. Missing:', bqConfig.missing.join(', '));
+      console.warn('[BigQuery] Not configured, skipping init. Missing:', bqConfig.missing.join(', '));
     }
 
-    // 8️⃣ Register all scheduled jobs
-    //    startAllCronJobs() is async — it seeds CronJobStatus documents
+    // 8. Register all scheduled jobs
+    //    startAllCronJobs() is async: it seeds CronJobStatus documents
     //    before handing off to each job's start function.
     //    Order is enforced inside cronRegistry.js:
-    //      AbandonmentSweep → DiscountCleanup → AuditCleanup → RecoveryEmailCron
+    //      AbandonmentSweep -> DiscountCleanup -> AuditCleanup -> RecoveryEmailCron
     await startAllCronJobs();
 
-    // 9️⃣ Start Express server
+    // 9. Start Express server
     const PORT = process.env.PORT || 8000;
     server = app.listen(PORT, () => {
       console.log('\n' + '='.repeat(50));
-      console.log('🚀 SERVER STARTED SUCCESSFULLY');
+      console.log('SERVER STARTED SUCCESSFULLY');
       console.log('='.repeat(50));
-      console.log(`📡 Port: ${PORT}`);
-      console.log(`🌍 Environment: ${process.env.NODE_ENV || 'development'}`);
-      console.log(`🕐 Time: ${new Date().toLocaleString()}`);
-      console.log(`🔗 URL: http://localhost:${PORT}`);
+      console.log(`Port: ${PORT}`);
+      console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
+      console.log(`Time: ${new Date().toLocaleString()}`);
+      console.log(`URL: http://localhost:${PORT}`);
       console.log('='.repeat(50) + '\n');
 
       const dbStatus = getDBStatus();
       if (dbStatus.isConnected) {
-        console.log('📊 Database Status:');
-        console.log(`   - Connected: ✅`);
+        console.log('Database Status:');
+        console.log('   - Connected: yes');
         console.log(`   - Host: ${dbStatus.host}`);
         console.log(`   - Database: ${dbStatus.name}`);
         console.log(`   - Models loaded: ${dbStatus.models.length}`);
@@ -135,30 +135,30 @@ const startServer = async () => {
     /* ================= SERVER ERROR ================= */
     server.on('error', (error) => {
       if (error.code === 'EADDRINUSE') {
-        console.error(`❌ Port ${PORT} is already in use`);
+        console.error(`Port ${PORT} is already in use`);
       } else {
-        console.error('❌ Server error:', error);
+        console.error('Server error:', error);
       }
       process.exit(1);
     });
 
     /* ================= UNHANDLED REJECTIONS ================= */
     process.on('unhandledRejection', async (err, promise) => {
-      console.error('💥 UNHANDLED REJECTION! Shutting down gracefully...');
+      console.error('UNHANDLED REJECTION. Shutting down gracefully...');
       console.error('Error name:', err.name);
       console.error('Error message:', err.message);
       console.error('Promise:', promise);
 
       if (server) {
         server.close(async () => {
-          console.log('✅ Server closed gracefully');
+          console.log('Server closed gracefully');
           stopAllCronJobs();
           await shutdownRedis();
           process.exit(1);
         });
 
         setTimeout(() => {
-          console.error('⚠️ Forcing shutdown after timeout');
+          console.error('Forcing shutdown after timeout');
           process.exit(1);
         }, 10000);
       }
@@ -166,13 +166,13 @@ const startServer = async () => {
 
     /* ================= SIGTERM HANDLER ================= */
     process.on('SIGTERM', async () => {
-      console.log('📡 SIGTERM received. Starting graceful shutdown...');
+      console.log('SIGTERM received. Starting graceful shutdown...');
       if (server) {
-        // Stop all cron jobs first — prevents new runs starting mid-shutdown
+        // Stop all cron jobs first to prevent new runs starting mid-shutdown
         stopAllCronJobs();
 
         server.close(async () => {
-          console.log('✅ Server closed gracefully');
+          console.log('Server closed gracefully');
           await shutdownRedis();
           process.exit(0);
         });
@@ -180,9 +180,9 @@ const startServer = async () => {
     });
 
   } catch (error) {
-    console.error('💥 Failed to start server:', error.message);
+    console.error('Failed to start server:', error.message);
     console.error('Stack trace:', error.stack);
-    if (redis.isOpen) await shutdownRedis();
+    if (redis?.isOpen) await shutdownRedis();
     process.exit(1);
   }
 };

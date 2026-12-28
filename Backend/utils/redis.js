@@ -4,30 +4,31 @@ import { createClient } from 'redis';
 /* ================= CONFIG ================= */
 
 const PREFIX = 'epicstore:';
+const CONNECT_TIMEOUT_MS = 5000;
 
 const REDIS_HOST = process.env.REDIS_HOST;
 const REDIS_PORT = Number(process.env.REDIS_PORT);
+const REDIS_USER = process.env.REDIS_USER || 'default';
 const REDIS_PASSWORD = process.env.REDIS_PASSWORD;
 
-const REDIS_AVAILABLE = !!REDIS_HOST && Number.isInteger(REDIS_PORT) && REDIS_PORT > 0;
+const REDIS_AVAILABLE =
+  !!REDIS_HOST && !!REDIS_PASSWORD && Number.isInteger(REDIS_PORT) && REDIS_PORT > 0;
 
 if (!REDIS_AVAILABLE) {
-  console.warn('⚠️ Redis environment variables missing or invalid. Caching will be disabled.');
+  console.warn('Redis environment variables missing or invalid. Caching will be disabled.');
 }
 
 /* ================= CLIENT ================= */
 
 const redis = REDIS_AVAILABLE
   ? createClient({
-      username: 'default',
-      password: REDIS_PASSWORD || undefined,
+      username: REDIS_USER,
+      password: REDIS_PASSWORD,
       socket: {
         host: REDIS_HOST,
         port: REDIS_PORT,
-        reconnectStrategy: retries => {
-          console.warn(`🔄 Redis reconnect attempt #${retries}`);
-          return Math.min(retries * 100, 3000);
-        }
+        connectTimeout: CONNECT_TIMEOUT_MS,
+        reconnectStrategy: retries => Math.min(retries * 500, 30000)
       }
     })
   : null;
@@ -35,46 +36,50 @@ const redis = REDIS_AVAILABLE
 /* ================= EVENTS ================= */
 
 if (redis) {
-  redis.on('connect',      () => console.log('✅ Redis connected'));
-  redis.on('ready',        () => console.log('🚀 Redis ready'));
-  redis.on('reconnecting', () => console.warn('🔄 Redis reconnecting...'));
-  redis.on('end',          () => console.warn('⚠️ Redis connection closed'));
-  redis.on('error',   err => console.error('❌ Redis error:', err));
+  redis.on('connect',      () => console.log('Redis connected'));
+  redis.on('ready',        () => console.log('Redis ready'));
+  redis.on('reconnecting', () => console.warn('Redis reconnecting...'));
+  redis.on('end',          () => console.warn('Redis connection closed'));
+  redis.on('error',   err => console.error('Redis error:', err.message));
 }
+
+/* ================= HELPERS ================= */
+
+// Use isReady rather than isOpen: isOpen remains true during reconnects, causing commands to queue
+const isReady = () => redis !== null && redis.isReady;
 
 /* ================= INITIALIZER ================= */
 
 export const initializeRedis = async () => {
   if (!redis) {
-    console.warn('⚠️ Redis client not created — skipping initialization');
+    console.warn('Redis client not created — skipping initialization');
     return;
   }
 
   if (redis.isOpen) {
-    console.log('ℹ️ Redis already connected');
+    console.log('Redis already connected');
     return;
   }
 
+  let timer;
   try {
-    await redis.connect();
+    // connect() retries indefinitely; bound it so server startup is not blocked
+    await Promise.race([
+      redis.connect(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Redis connect timed out')), CONNECT_TIMEOUT_MS);
+      })
+    ]);
 
-    if (process.env.NODE_ENV !== 'production') {
-      await redis.set(`${PREFIX}healthcheck`, 'ok', { EX: 10 });
-      const value = await redis.get(`${PREFIX}healthcheck`);
-      await redis.del(`${PREFIX}healthcheck`);
-
-      if (value !== 'ok') throw new Error('Redis health check failed');
-      console.log('🎉 Redis health check passed');
-    }
+    await redis.ping();
+    console.log('Redis health check passed');
   } catch (error) {
-    console.error('❌ Redis initialization failed:', error);
-    console.warn('⚠️ Application will continue without Redis caching');
+    console.error('Redis initialization failed:', error.message);
+    console.warn('Application will continue without Redis caching');
+  } finally {
+    clearTimeout(timer);
   }
 };
-
-/* ================= HELPERS ================= */
-
-const isReady = () => redis !== null && redis.isOpen;
 
 /* ================= CACHE HELPERS ================= */
 
@@ -101,18 +106,16 @@ export const setCache = async (key, value, ttl = 300) => {
 export const deleteCache = async key => {
   try {
     if (!isReady()) return;
-    await redis.del(PREFIX + key);
+    await redis.del([PREFIX + key, `${PREFIX + key}:age`]);
   } catch (error) {
     console.error('Redis DEL error:', error);
   }
 };
 
 /**
- *
  * @param {string} pattern - Glob pattern, e.g. 'sitemap*', 'product_*_seo'
  * @returns {Promise<number>} Number of keys deleted
  */
-
 export const deleteCachePattern = async pattern => {
   try {
     if (!isReady()) {
@@ -120,28 +123,22 @@ export const deleteCachePattern = async pattern => {
       return 0;
     }
 
-    const fullPattern = PREFIX + pattern;
-    let cursor = 0;
+    let cursor = '0';
     let deletedCount = 0;
 
     do {
-      const result = await redis.scan(String(cursor), {
-        MATCH: fullPattern,
-        COUNT: 100
-      });
+      const result = await redis.scan(cursor, { MATCH: PREFIX + pattern, COUNT: 100 });
 
-      cursor = result.cursor;
-      const keys = result.keys;
+      // node-redis v4 returns a number, v5 a string
+      cursor = String(result.cursor);
 
-      if (keys.length > 0) {
-        await redis.del(keys);
-        deletedCount += keys.length;
+      if (result.keys.length > 0) {
+        deletedCount += await redis.del(result.keys);
       }
-
-    } while (cursor !== 0);
+    } while (cursor !== '0');
 
     if (deletedCount > 0) {
-      console.log(`🗑️ Deleted ${deletedCount} keys matching pattern: ${pattern}`);
+      console.log(`Deleted ${deletedCount} keys matching pattern: ${pattern}`);
     }
 
     return deletedCount;
@@ -152,7 +149,6 @@ export const deleteCachePattern = async pattern => {
 };
 
 /**
- * Get multiple cache keys at once.
  * @param {string[]} keys
  * @returns {Promise<Object>} Map of key → parsed value (or null on miss)
  */
@@ -160,15 +156,11 @@ export const getCacheMultiple = async keys => {
   try {
     if (!isReady() || !keys.length) return {};
 
-    const prefixedKeys = keys.map(k => PREFIX + k);
-    const values = await redis.mGet(prefixedKeys);
+    const values = await redis.mGet(keys.map(k => PREFIX + k));
 
-    const result = {};
-    keys.forEach((key, index) => {
-      result[key] = values[index] ? JSON.parse(values[index]) : null;
-    });
-
-    return result;
+    return Object.fromEntries(
+      keys.map((key, i) => [key, values[i] ? JSON.parse(values[i]) : null])
+    );
   } catch (error) {
     console.error('Redis MGET error:', error);
     return {};
@@ -176,9 +168,7 @@ export const getCacheMultiple = async keys => {
 };
 
 /**
- * Set multiple cache keys atomically via pipeline.
- * @param {Object} keyValuePairs
- * @param {number} ttl
+ * Set multiple cache keys in one MULTI transaction.
  */
 export const setCacheMultiple = async (keyValuePairs, ttl = 300) => {
   try {
@@ -195,32 +185,25 @@ export const setCacheMultiple = async (keyValuePairs, ttl = 300) => {
 };
 
 /**
- * Atomically increment a counter. Sets TTL only on first creation.
- * @param {string} key
- * @param {number} increment
- * @param {number} ttl
- * @returns {Promise<number>} New counter value
+ * Increment a counter. TTL is set only on first creation.
  */
 export const incrementCache = async (key, increment = 1, ttl = 3600) => {
   try {
     if (!isReady()) return 0;
 
-    const newValue = await redis.incrBy(PREFIX + key, increment);
-    if (newValue === increment) {
-      await redis.expire(PREFIX + key, ttl);
-    }
-    return newValue;
+    const [newValue] = await redis
+      .multi()
+      .incrBy(PREFIX + key, increment)
+      .expire(PREFIX + key, ttl, 'NX') // needs Redis 7+
+      .exec();
+
+    return Number(newValue);
   } catch (error) {
     console.error('Redis INCR error:', error);
     return 0;
   }
 };
 
-/**
- * Check whether a cache key exists.
- * @param {string} key
- * @returns {Promise<boolean>}
- */
 export const cacheExists = async key => {
   try {
     if (!isReady()) return false;
@@ -232,64 +215,61 @@ export const cacheExists = async key => {
 };
 
 /**
- * Cache-aside helper: return cached value or fetch, cache, and return.
- * @param {string} key
- * @param {Function} fetchFn - async () => value
- * @param {number} ttl
- * @returns {Promise<any>}
+ * Cache-aside: return cached value or fetch, cache, and return.
  */
 export const getCacheWithFallback = async (key, fetchFn, ttl = 300) => {
-  try {
-    const cached = await getCache(key);
-    if (cached !== null) return cached;
+  const cached = await getCache(key);
+  if (cached !== null) return cached;
 
-    const data = await fetchFn();
-    await setCache(key, data, ttl);
-    return data;
-  } catch (error) {
-    console.error('Cache with fallback error:', error);
-    return fetchFn();
-  }
+  const data = await fetchFn();
+  await setCache(key, data, ttl);
+  return data;
 };
 
-/**
- * Distributed lock: acquire a named lock for up to `ttl` seconds.
- * @param {string} lockKey
- * @param {number} ttl  Lock duration in seconds
- * @returns {Promise<boolean>} true if lock was acquired
- */
+/* ================= LOCKS ================= */
+
+// Token per lock held by this process, so another process's lock is never released
+const lockTokens = new Map();
+
+const RELEASE_SCRIPT = `
+  if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+  end
+  return 0
+`;
+
 export const acquireLock = async (lockKey, ttl = 30) => {
   try {
     if (!isReady()) return false;
-    const result = await redis.set(PREFIX + 'lock:' + lockKey, '1', { NX: true, EX: ttl });
-    return result === 'OK';
+    const token = crypto.randomUUID();
+    const result = await redis.set(`${PREFIX}lock:${lockKey}`, token, { NX: true, EX: ttl });
+    if (result !== 'OK') return false;
+    lockTokens.set(lockKey, token);
+    return true;
   } catch (error) {
     console.error('Redis lock acquire error:', error);
     return false;
   }
 };
 
-/**
- * Release a distributed lock.
- * @param {string} lockKey
- */
 export const releaseLock = async lockKey => {
+  const token = lockTokens.get(lockKey);
+  lockTokens.delete(lockKey);
+
   try {
-    if (!isReady()) return;
-    await redis.del(PREFIX + 'lock:' + lockKey);
+    if (!isReady() || !token) return;
+    await redis.eval(RELEASE_SCRIPT, {
+      keys: [`${PREFIX}lock:${lockKey}`],
+      arguments: [token]
+    });
   } catch (error) {
     console.error('Redis lock release error:', error);
   }
 };
 
 /**
- * Run `fn` under a distributed lock. Returns null if the lock could not be
- * acquired (another process already holds it).
- *
- * @param {string} lockKey
- * @param {Function} fn - async function to execute while holding the lock
- * @param {number} lockTTL - maximum lock duration in seconds
- * @returns {Promise<any|null>} Result of fn, or null if lock not acquired
+ * Run `fn` under a lock. Returns null if the lock isn't acquired
+ * (held elsewhere, or Redis is down).
  */
 export const executeWithLock = async (lockKey, fn, lockTTL = 30) => {
   const acquired = await acquireLock(lockKey, lockTTL);
@@ -305,80 +285,17 @@ export const executeWithLock = async (lockKey, fn, lockTTL = 30) => {
   }
 };
 
-/**
- * Stale-While-Revalidate for JSON objects.
- * Returns cached data immediately; if the entry is older than `staleAfter`
- * seconds, a background refresh is triggered without blocking the caller.
- * Age is tracked in a separate Redis key to avoid polluting the data object
- * and to support arrays (spreading an array into an object breaks .map() etc.)
- *
- * @param {string} key
- * @param {Function} fetchFn - async () => value (object or array)
- * @param {Object} options - { ttl: 300, staleAfter: 240 }
- * @returns {Promise<any>}
- */
-export const getCacheWithSWR = async (key, fetchFn, options = {}) => {
-  const { ttl = 300, staleAfter = 240 } = options;
-
-  try {
-    if (!isReady()) return fetchFn();
-
-    const cached = await redis.get(PREFIX + key);
-
-    if (cached) {
-      const data = JSON.parse(cached);
-
-      const ageKey = `${PREFIX + key}:age`;
-      const cachedAt = await redis.get(ageKey);
-      const age = cachedAt ? Date.now() - parseInt(cachedAt) : Infinity;
-
-      if (age > staleAfter * 1000) {
-        fetchFn()
-          .then(fresh => {
-            setCache(key, fresh, ttl);
-            redis.set(ageKey, String(Date.now()), { EX: ttl });
-          })
-          .catch(err => console.error('SWR refresh error:', err));
-      }
-
-      return data;
-    }
-
-    const data = await fetchFn();
-    await setCache(key, data, ttl);
-    await redis.set(`${PREFIX + key}:age`, String(Date.now()), { EX: ttl });
-    return data;
-  } catch (error) {
-    console.error('SWR cache error:', error);
-    return fetchFn();
-  }
-};
-
 /* ================= RAW STRING CACHE (XML / HTML / text) ================= */
 
-/**
- * Store a raw string (XML, HTML, etc.) without JSON serialization.
- * @param {string} key
- * @param {string} value
- * @param {number} ttl
- */
 export const setCacheRaw = async (key, value, ttl = 300) => {
   try {
-    if (!isReady()) {
-      console.warn('Redis not connected, skipping raw cache set');
-      return;
-    }
+    if (!isReady()) return;
     await redis.set(PREFIX + key, value, { EX: ttl });
   } catch (error) {
     console.error('Redis SET (raw) error:', error);
   }
 };
 
-/**
- * Retrieve a raw string from cache without JSON parsing.
- * @param {string} key
- * @returns {Promise<string|null>}
- */
 export const getCacheRaw = async key => {
   try {
     if (!isReady()) return null;
@@ -389,78 +306,50 @@ export const getCacheRaw = async key => {
   }
 };
 
-/**
- * Cache-aside for raw strings: return cached value or fetch, cache, and return.
- * @param {string} key
- * @param {Function} fetchFn - async () => string
- * @param {number} ttl
- * @returns {Promise<string>}
- */
 export const getCacheRawWithFallback = async (key, fetchFn, ttl = 300) => {
-  try {
-    const cached = await getCacheRaw(key);
-    if (cached !== null) return cached;
+  const cached = await getCacheRaw(key);
+  if (cached !== null) return cached;
 
-    const data = await fetchFn();
-    await setCacheRaw(key, data, ttl);
-    return data;
-  } catch (error) {
-    console.error('Cache with fallback (raw) error:', error);
-    return fetchFn();
-  }
+  const data = await fetchFn();
+  await setCacheRaw(key, data, ttl);
+  return data;
 };
+
+/* ================= STALE-WHILE-REVALIDATE ================= */
 
 /**
- * Stale-While-Revalidate for raw strings (XML, HTML, etc.).
- * Returns cached string immediately; triggers a background refresh if stale.
- * Age is tracked via a separate `:age` key.
- *
- * @param {string} key
- * @param {Function} fetchFn - async () => string
- * @param {Object} options - { ttl: 300, staleAfter: 240 }
- * @returns {Promise<string>}
+ * Returns cached data immediately and refreshes in the background when older
+ * than `staleAfter` seconds. Age lives in a separate `:age` key.
  */
-export const getCacheRawWithSWR = async (key, fetchFn, options = {}) => {
-  const { ttl = 300, staleAfter = 240 } = options;
+const swr = async (key, fetchFn, { ttl = 300, staleAfter = 240 }, read, write) => {
+  const ageKey = `${key}:age`;
 
-  try {
-    if (!isReady()) return fetchFn();
+  const refresh = async () => {
+    const fresh = await fetchFn();
+    await write(key, fresh, ttl);
+    await setCacheRaw(ageKey, String(Date.now()), ttl);
+    return fresh;
+  };
 
-    const cached = await redis.get(PREFIX + key);
+  const cached = await read(key);
+  if (cached === null) return refresh();
 
-    if (cached) {
-      const ageKey = `${PREFIX + key}:age`;
-      const cachedAt = await redis.get(ageKey);
-      const age = cachedAt ? Date.now() - parseInt(cachedAt) : Infinity;
-
-      if (age > staleAfter * 1000) {
-        fetchFn()
-          .then(fresh => {
-            setCacheRaw(key, fresh, ttl);
-            redis.set(ageKey, String(Date.now()), { EX: ttl });
-          })
-          .catch(err => console.error('SWR raw refresh error:', err));
-      }
-
-      return cached;
-    }
-
-    const data = await fetchFn();
-    await setCacheRaw(key, data, ttl);
-    await redis.set(`${PREFIX + key}:age`, String(Date.now()), { EX: ttl });
-    return data;
-  } catch (error) {
-    console.error('SWR raw cache error:', error);
-    return fetchFn();
+  const cachedAt = await getCacheRaw(ageKey);
+  if (!cachedAt || Date.now() - Number(cachedAt) > staleAfter * 1000) {
+    refresh().catch(err => console.error('SWR refresh error:', err));
   }
+
+  return cached;
 };
+
+export const getCacheWithSWR = (key, fetchFn, options = {}) =>
+  swr(key, fetchFn, options, getCache, setCache);
+
+export const getCacheRawWithSWR = (key, fetchFn, options = {}) =>
+  swr(key, fetchFn, options, getCacheRaw, setCacheRaw);
 
 /* ================= STATS ================= */
 
-/**
- * Return Redis server statistics.
- * @returns {Promise<Object>}
- */
 export const getCacheStats = async () => {
   try {
     if (!isReady()) return { connected: false };
@@ -478,10 +367,13 @@ export const getCacheStats = async () => {
 
 export const shutdownRedis = async () => {
   try {
-    if (redis && redis.isOpen) {
-      await redis.quit();
-      console.log('🛑 Redis connection closed gracefully');
-    }
+    if (!redis || !redis.isOpen) return;
+
+    // quit() can hang while the client is reconnecting
+    if (redis.isReady) await redis.quit();
+    else await redis.disconnect();
+
+    console.log('Redis connection closed');
   } catch (error) {
     console.error('Redis shutdown error:', error);
   }
