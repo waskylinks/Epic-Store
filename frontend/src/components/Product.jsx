@@ -9,8 +9,6 @@ import { toast } from 'react-toastify';
 import { FiEye, FiShoppingCart } from 'react-icons/fi';
 import { FaHeart, FaRegHeart } from 'react-icons/fa';
 
-// ── Pure helpers (outside component — no re-creation on render) ───────────────
-
 const formatPrice = (amount, currency = 'USD') =>
   new Intl.NumberFormat('en-US', {
     style: 'currency',
@@ -21,23 +19,16 @@ const formatPrice = (amount, currency = 'USD') =>
 const getPrimaryImage = (product) => {
   const arr = product.images || product.image || [];
   const primary = arr.find((img) => img.isPrimary) || arr[0];
-  return {
-    url: primary?.url || '/placeholder-product.png',
-    alt: primary?.alt || product.name,
-  };
+  return { url: primary?.url || '/placeholder-product.png', alt: primary?.alt || product.name };
 };
 
 const getStock = (product) => product.inventory?.stock ?? product.stock ?? 0;
 
-const resolveSalePrice = (product) => {
-  if (product.isOnSale && product.pricing?.sale != null) return product.pricing.sale;
-  const regular = product.pricing?.regular || product.price || 0;
+// A sale price only counts when it is below the regular price
+const resolveSalePrice = (product, regular) => {
   const sale = product.pricing?.sale;
   return sale != null && sale < regular ? sale : null;
 };
-
-const getDiscountPct = (regular, sale) =>
-  sale && regular > sale ? Math.round(((regular - sale) / regular) * 100) : 0;
 
 const resolveStockState = (product) => {
   const status = product.inventory?.status;
@@ -47,64 +38,24 @@ const resolveStockState = (product) => {
   return 'in';
 };
 
-// ── Component ─────────────────────────────────────────────────────────────────
-
-function Product({
-  product,
-  hideNewBadge = false,
-  onQuickAdd,
-  showQuickActions = true,
-}) {
+function Product({ product, hideNewBadge = false, onQuickAdd, showQuickActions = true }) {
   const dispatch = useDispatch();
   const navigate = useNavigate();
-
-  const [isHovered, setIsHovered] = useState(false);
   const [cartLoading, setCartLoading] = useState(false);
-
   const { items: wishlistItems, itemLoading } = useSelector((s) => s.wishlist);
   const { isAuthenticated } = useSelector((s) => s.user);
 
-  const currency    = product?.pricing?.currency || 'USD';
-  const regular     = product?.pricing?.regular || product?.price || 0;
-  const salePrice   = product ? resolveSalePrice(product) : null;
-  const discount    = getDiscountPct(regular, salePrice);
-  const primaryImg  = product ? getPrimaryImage(product) : { url: '/placeholder-product.png', alt: '' };
-  const stockState  = product ? resolveStockState(product) : 'out';
-  const stock       = product ? getStock(product) : 0;
-  const isAddable   = stockState === 'in' || stockState === 'low';
+  // Wishlist items can be populated ({ product: { _id } }) or plain ids
+  const isInWishlist = wishlistItems.some(
+    (item) => (item.product?._id || item.product) === product?._id
+  );
 
-  const productUrl = product?.slug
-    ? `/products/${product.slug}`
-    : `/product/${product?._id}`;
-
-  // [FIX] Normalise both populated ({ product: { _id } }) and unpopulated
-  // ({ product: <string id> }) wishlist item shapes when checking membership.
-  const isInWishlist = wishlistItems.some((item) => {
-    const wid = item.product?._id || item.product;
-    return wid === product?._id;
-  });
-
-  const isWishlistBusy = itemLoading[product?._id] || false;
-
-  const stockLabel = {
-    in:           'In Stock',
-    low:          `Only ${stock} left`,
-    out:          'Out of Stock',
-    discontinued: 'Discontinued',
-  }[stockState];
-
-  // ── Handlers ──────────────────────────────────────────────────────────────
-
-  const handleWishlistToggle = useCallback(async (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-
+  const handleWishlistToggle = useCallback(async () => {
     if (!isAuthenticated) {
       toast.info('Please login to add items to wishlist', { position: 'top-center', autoClose: 2000 });
       navigate('/login');
       return;
     }
-
     try {
       if (isInWishlist) {
         await dispatch(removeFromWishlist(product._id)).unwrap();
@@ -112,146 +63,111 @@ function Product({
         await dispatch(addToWishlist(product._id)).unwrap();
         dispatch(trackWishlistAnalytics({ id: product._id, increment: true }));
       }
-    // eslint-disable-next-line no-unused-vars
-    } catch (err) {
-      // Silent — only surface cart errors to avoid double-toast confusion.
-      // Uncomment if you want error feedback:
-      // toast.error(err?.message || 'Something went wrong', { position: 'top-center', autoClose: 3000 });
+    } catch {
+      // Silent on purpose: only cart errors are surfaced
     }
   }, [isAuthenticated, isInWishlist, product, dispatch, navigate]);
 
-  const handleQuickAdd = useCallback(async (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (!isAddable) {
-      toast.error('This product is unavailable', { position: 'top-center', autoClose: 2000 });
-      return;
-    }
-
+  const handleQuickAdd = useCallback(async () => {
     if (onQuickAdd) {
       onQuickAdd(product._id);
       return;
     }
-
     try {
       setCartLoading(true);
       await dispatch(addItemsToCart({ id: product._id, quantity: 1 })).unwrap();
       toast.success('Added to cart', { position: 'top-center', autoClose: 2000 });
     } catch (err) {
-      toast.error(err?.message || 'Could not add to cart', {
-        position: 'top-center',
-        autoClose: 3000,
-      });
+      toast.error(err?.message || 'Could not add to cart', { position: 'top-center', autoClose: 3000 });
     } finally {
       setCartLoading(false);
     }
-  }, [isAddable, onQuickAdd, product, dispatch]);
+  }, [onQuickAdd, product, dispatch]);
 
-  // ── Early return after all hooks ──────────────────────────────────────────
   if (!product) return null;
 
-  // ── Render ────────────────────────────────────────────────────────────────
-  return (
-    <Link to={productUrl} className="pc-link" aria-label={`View ${product.name}`}>
-      <article
-        className={`pc-card ${isHovered ? 'pc-card--hovered' : ''}`}
-        onMouseEnter={() => setIsHovered(true)}
-        onMouseLeave={() => setIsHovered(false)}
-      >
-        {/* ── Image ── */}
-        <div className="pc-image-wrap">
-          <img
-            src={primaryImg.url}
-            alt={primaryImg.alt}
-            className="pc-image"
-            loading="lazy"
-            decoding="async"
-          />
+  const currency = product.pricing?.currency || 'USD';
+  const regular = product.pricing?.regular || product.price || 0;
+  const salePrice = resolveSalePrice(product, regular);
+  const discount = salePrice != null ? Math.round(((regular - salePrice) / regular) * 100) : 0;
+  const image = getPrimaryImage(product);
+  const stockState = resolveStockState(product);
+  const isAddable = stockState === 'in' || stockState === 'low';
+  const productUrl = product.slug ? `/products/${product.slug}` : `/product/${product._id}`;
+  const rating = Number(product.ratings) || 0;
+  const wishLabel = isInWishlist ? 'Remove from wishlist' : 'Save to wishlist';
+  const stockLabel = {
+    in: 'In Stock',
+    low: `Only ${getStock(product)} left`,
+    out: 'Out of Stock',
+    discontinued: 'Discontinued',
+  }[stockState];
 
-          {/* Badges */}
-          <div className="pc-badges" aria-label="Product labels">
-            {discount > 0 && (
-              <span className="pc-badge pc-badge--discount">−{discount}%</span>
-            )}
-            {product.isNewArrival && !hideNewBadge && (
-              <span className="pc-badge pc-badge--new">New</span>
-            )}
-            {product.isFeatured && (
-              <span className="pc-badge pc-badge--featured">Featured</span>
-            )}
-            {product.isBestseller && (
-              <span className="pc-badge pc-badge--bestseller">Bestseller</span>
-            )}
-            {stockState === 'out' && (
-              <span className="pc-badge pc-badge--soldout">Sold Out</span>
-            )}
-            {stockState === 'discontinued' && (
-              <span className="pc-badge pc-badge--discontinued">Discontinued</span>
-            )}
+  const badges = [
+    discount > 0 && ['discount', `−${discount}%`],
+    product.isNewArrival && !hideNewBadge && ['new', 'New'],
+    product.isFeatured && ['featured', 'Featured'],
+    product.isBestseller && ['bestseller', 'Bestseller'],
+    stockState === 'out' && ['soldout', 'Sold Out'],
+    stockState === 'discontinued' && ['discontinued', 'Discontinued'],
+  ].filter(Boolean);
+
+  return (
+    <div className="pc-link">
+      <article className="pc-card">
+        <div className="pc-image-wrap">
+          <img src={image.url} alt={image.alt} className="pc-image" loading="lazy" decoding="async" />
+
+          <div className="pc-badges">
+            {badges.map(([type, label]) => (
+              <span key={type} className={`pc-badge pc-badge--${type}`}>{label}</span>
+            ))}
           </div>
 
-          {/* Quick actions overlay */}
           {showQuickActions && (
-            <div
-              className={`pc-actions ${isHovered ? 'pc-actions--visible' : ''}`}
-              role="group"
-              aria-label="Quick actions"
-            >
+            <div className="pc-actions" role="group" aria-label="Quick actions">
               <button
+                type="button"
                 className="pc-action-btn"
-                onClick={(e) => { e.preventDefault(); navigate(productUrl); }}
-                title="View Details"
+                onClick={() => navigate(productUrl)}
+                title="View details"
                 aria-label="View product details"
               >
                 <FiEye aria-hidden="true" />
               </button>
-
               <button
-                className={`pc-action-btn pc-action-btn--wish ${isInWishlist ? 'pc-action-btn--wish-active' : ''}`}
+                type="button"
+                className={`pc-action-btn ${isInWishlist ? 'pc-action-btn--wish-active' : ''}`}
                 onClick={handleWishlistToggle}
-                disabled={isWishlistBusy}
-                title={isInWishlist ? 'Remove from wishlist' : 'Save to wishlist'}
-                aria-label={isInWishlist ? 'Remove from wishlist' : 'Save to wishlist'}
+                disabled={itemLoading[product._id] || false}
+                title={wishLabel}
+                aria-label={wishLabel}
                 aria-pressed={isInWishlist}
               >
-                {isInWishlist ? (
-                  <FaHeart aria-hidden="true" />
-                ) : (
-                  <FaRegHeart aria-hidden="true" />
-                )}
+                {isInWishlist ? <FaHeart aria-hidden="true" /> : <FaRegHeart aria-hidden="true" />}
               </button>
             </div>
           )}
         </div>
 
-        {/* ── Info ── */}
         <div className="pc-info">
-          {/* Brand + Category */}
           <div className="pc-meta">
             {product.brand && <span className="pc-brand">{product.brand}</span>}
             <span className="pc-category">{product.category}</span>
           </div>
 
-          {/* Name */}
-          <h3 className="pc-name">{product.name}</h3>
+          {/* This link stretches over the whole card */}
+          <h3 className="pc-name">
+            <Link to={productUrl} className="pc-name-link">{product.name}</Link>
+          </h3>
 
-          {/* Rating */}
-          <div className="pc-rating" aria-label={`Rated ${product.ratings || 0} out of 5`}>
-            <div className="pc-stars" aria-hidden="true">
-              {[...Array(5)].map((_, i) => (
-                <span
-                  key={i}
-                  className={`pc-star ${i < Math.floor(Number(product.ratings) || 0) ? 'pc-star--filled' : ''}`}
-                >
-                  ★
-                </span>
-              ))}
-            </div>
+          <div className="pc-rating" role="img" aria-label={`Rated ${rating} out of 5`}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <span key={i} className={`pc-star ${i < Math.floor(rating) ? 'pc-star--filled' : ''}`}>★</span>
+            ))}
             <span className="pc-review-count">({product.numOfReviews || 0})</span>
           </div>
 
-          {/* Price */}
           <div className="pc-price">
             {salePrice != null ? (
               <>
@@ -263,16 +179,12 @@ function Product({
             )}
           </div>
 
-          {/* Footer: stock status + add to cart */}
           <div className="pc-footer">
-            <span className={`pc-stock pc-stock--${stockState}`} aria-live="polite">
-              {stockState === 'low' && <span className="pc-stock-dot" aria-hidden="true" />}
-              {stockLabel}
-            </span>
-
+            <span className={`pc-stock pc-stock--${stockState}`}>{stockLabel}</span>
             {isAddable && (
               <button
-                className={`pc-cart-btn ${cartLoading ? 'pc-cart-btn--loading' : ''}`}
+                type="button"
+                className="pc-cart-btn"
                 onClick={handleQuickAdd}
                 disabled={cartLoading}
                 aria-label={`Add ${product.name} to cart`}
@@ -290,7 +202,7 @@ function Product({
           </div>
         </div>
       </article>
-    </Link>
+    </div>
   );
 }
 

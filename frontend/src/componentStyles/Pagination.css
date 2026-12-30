@@ -1,54 +1,59 @@
+/* Pagination */
 .pagination {
+  --pg-bg:     #ffffff;
+  --pg-border: #d1d5db;
+  --pg-text:   #374151;
+  --pg-hover:  #f3f4f6;
+
   display: flex;
-  justify-content: center;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  padding: 10px;
-  border-radius: 8px;
-  margin-top:100px;
+  margin-top: 40px;
+  padding: 12px;
+}
+
+[data-theme="dark"] .pagination {
+  --pg-bg:     #1f2937;
+  --pg-border: #374151;
+  --pg-text:   #d1d5db;
+  --pg-hover:  #283548;
 }
 
 .pagination-btn {
-  padding: 8px 12px;
-  font-size: 1rem;
-  font-weight: bold;
-  color: var(--text-primary);
-  color:var(--bg-primary);
-  border: 1px solid var(--border-color);
-  border-radius: 4px;
+  min-width: 40px;
+  height: 40px;
+  padding: 0 12px;
+  background: var(--pg-bg);
+  border: 1px solid var(--pg-border);
+  border-radius: 8px;
+  color: var(--pg-text);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
   cursor: pointer;
-  transition: all 0.3s ease-in-out;
+  transition: background-color .2s, border-color .2s, color .2s;
 }
 
-.pagination-btn:hover {
-  background-color: var(--primary-main);
-  color: var(--text-light);
-  box-shadow: var(--shadow-md);
+.pagination-btn:hover:not(:disabled):not(.active) {
+  background: var(--pg-hover);
+  border-color: #ff3c3c;
+  color: #ff3c3c;
 }
 
 .pagination-btn.active {
-  background-color: var(--primary-dark);
-  color: var(--text-primary);
-  border-color: var(--primary-main);
+  background: #ff3c3c;
+  border-color: #ff3c3c;
+  color: #111827;
   cursor: default;
-  box-shadow: var(--shadow-sm);
 }
 
-.pagination-btn:disabled {
-  background-color: var(--bg-secondary);
-  color: var(--text-secondary);
-  cursor: not-allowed;
-  box-shadow: none;
-}
+.pagination-btn:disabled:not(.active) { opacity: .4; cursor: not-allowed; }
 
-@media (max-width: 768px) {
-  .pagination {
-    gap: 4px;
-    padding: 8px;
-  }
+.pagination-btn:focus-visible { outline: 2px solid #ff3c3c; outline-offset: 2px; }
 
-  .pagination-btn {
-    font-size: 0.9rem;
-    padding: 6px 10px;
-  }
+@media (max-width: 480px) {
+  .pagination { gap: 4px; margin-top: 24px; padding: 8px 0; }
+  .pagination-btn { min-width: 36px; padding: 0 8px; font-size: 13px; }
 }
