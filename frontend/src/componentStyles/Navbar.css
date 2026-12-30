@@ -37,15 +37,15 @@
 
 :root[data-theme="dark"] {
   color-scheme:     dark;
-  --nb-bg:          #262624;
-  --nb-panel:       #30302e;
-  --nb-drawer:      #1f1e1d;
-  --nb-surface:     #3a3a37;
-  --nb-border:      #454540;
-  --nb-border-md:   #5e5d57;
-  --nb-text:        #faf9f5;
-  --nb-text-sec:    #d6d4cb;
-  --nb-text-muted:  #a6a49b;
+  --nb-bg:          #111827;
+  --nb-panel:       #1f2937;
+  --nb-drawer:      #0d1117;
+  --nb-surface:     #283548;
+  --nb-border:      #374151;
+  --nb-border-md:   #4b5563;
+  --nb-text:        #f9fafb;
+  --nb-text-sec:    #d1d5db;
+  --nb-text-muted:  #9ca3af;
   --nb-coral-light: rgba(255, 60, 60, 0.14);
   --nb-danger:      #f87171;
   --nb-danger-bg:   rgba(248, 113, 113, 0.12);
