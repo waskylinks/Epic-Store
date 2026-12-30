@@ -16,11 +16,27 @@ import {
   Logout as LogoutIcon,
   KeyboardArrowDown as ArrowDownIcon,
   AssignmentReturn as ReturnsIcon,
+  DarkModeOutlined as MoonIcon,
+  LightModeOutlined as SunIcon,
 } from '@mui/icons-material';
 import { useSelector, useDispatch } from 'react-redux';
 import { logout, removeSuccess } from '../features/products/userSlice';
 import { checkNewDiscounts, clearNewDiscountDot } from '../features/discount/discountSlice';
 import { toast } from 'react-toastify';
+
+// Saved choice first, otherwise the OS preference
+const getInitialTheme = () => {
+  try {
+    const saved = localStorage.getItem('theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Storage blocked: fall through to the OS preference
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+};
+
+// Applied on import, before the navbar first renders
+document.documentElement.dataset.theme = getInitialTheme();
 
 const getUserDisplayName = (user) => {
   if (!user) return 'User';
@@ -55,6 +71,10 @@ function Navbar() {
   const [searchQuery,       setSearchQuery]        = useState('');
   const [isScrolled,        setIsScrolled]         = useState(false);
   const [isProfileMenuOpen, setIsProfileMenuOpen]  = useState(false);
+  const [theme,             setTheme]              = useState(
+    () => document.documentElement.dataset.theme || 'light'
+  );
+  const isDark = theme === 'dark';
 
   // [FIX] Derive wishlist badge count from items.length, not the separate
   // `count` field. `count` is only updated by getWishlist() round-trips, so
@@ -132,6 +152,17 @@ function Navbar() {
     document.body.style.overflow = isMenuOpen ? 'hidden' : 'unset';
     return () => { document.body.style.overflow = 'unset'; };
   }, [isMenuOpen]);
+
+  const toggleTheme = () => {
+    const next = isDark ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem('theme', next);
+    } catch {
+      // Storage blocked: the theme still applies for this visit
+    }
+    setTheme(next);
+  };
 
   const toggleSearch = () => {
     setIsSearchOpen((prev) => !prev);
@@ -301,6 +332,17 @@ function Navbar() {
               </button>
             </div>
           </div>
+
+          {/* Theme Toggle */}
+          <button
+            type="button"
+            className="nb-icon-link nb-theme-toggle"
+            onClick={toggleTheme}
+            aria-label={`Switch to ${isDark ? 'light' : 'dark'} mode`}
+          >
+            {isDark ? <SunIcon className="nb-icon" /> : <MoonIcon className="nb-icon" />}
+            <span className="nb-icon-label">{isDark ? 'Light' : 'Dark'}</span>
+          </button>
 
           {/* Wishlist */}
           <Link to="/wishlist" className="nb-icon-link nb-wishlist-link">
