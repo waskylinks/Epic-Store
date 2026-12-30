@@ -1,56 +1,34 @@
-/* Frontend/src/components/RefundStatusBadge.css */
-
+/* Refund status badge (refund-badge) */
 .refund-badge {
+  --rf-fg: #374151;
+  --rf-bg: #f3f4f6;
+
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.4rem 0.85rem;
-  font-size: 0.8rem;
-  font-weight: 600;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  background: var(--rf-bg);
   border-radius: 999px;
-  letter-spacing: 0.3px;
+  color: var(--rf-fg);
+  font-family: 'Plus Jakarta Sans', -apple-system, 'Segoe UI', sans-serif;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
 }
+.refund-badge-icon { flex-shrink: 0; }
 
-.refund-badge-icon {
-  font-size: 0.9rem;
-}
+.refund-badge-requested  { --rf-fg: #92400e; --rf-bg: #fef3c7; }
+.refund-badge-approved   { --rf-fg: #115e59; --rf-bg: #ccfbf1; }
+.refund-badge-processing { --rf-fg: #5b21b6; --rf-bg: #ede9fe; }
+.refund-badge-completed  { --rf-fg: #166534; --rf-bg: #dcfce7; }
+.refund-badge-rejected,
+.refund-badge-failed     { --rf-fg: #991b1b; --rf-bg: #fee2e2; }
 
-.refund-badge-label {
-  text-transform: uppercase;
-}
-
-/* Status Colors */
-.refund-badge-none {
-  color: #64748b;
-  background: rgba(100, 116, 139, 0.12);
-}
-
-.refund-badge-requested {
-  color: #f59e0b;
-  background: rgba(245, 158, 11, 0.12);
-}
-
-.refund-badge-approved {
-  color: #3b82f6;
-  background: rgba(59, 130, 246, 0.12);
-}
-
-.refund-badge-rejected {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.12);
-}
-
-.refund-badge-processing {
-  color: #8b5cf6;
-  background: rgba(139, 92, 246, 0.12);
-}
-
-.refund-badge-completed {
-  color: #16a34a;
-  background: rgba(22, 163, 74, 0.12);
-}
-
-.refund-badge-failed {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.12);
-}
+[data-theme="dark"] .refund-badge { --rf-fg: #d1d5db; --rf-bg: #374151; }
+[data-theme="dark"] .refund-badge-requested  { --rf-fg: #fcd34d; --rf-bg: #38290f; }
+[data-theme="dark"] .refund-badge-approved   { --rf-fg: #5eead4; --rf-bg: #11332f; }
+[data-theme="dark"] .refund-badge-processing { --rf-fg: #c4b5fd; --rf-bg: #2e2650; }
+[data-theme="dark"] .refund-badge-completed  { --rf-fg: #86efac; --rf-bg: #132e27; }
+[data-theme="dark"] .refund-badge-rejected,
+[data-theme="dark"] .refund-badge-failed     { --rf-fg: #fca5a5; --rf-bg: #3a1d24; }
