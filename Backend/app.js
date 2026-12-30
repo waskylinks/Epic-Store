@@ -2,18 +2,19 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import session from 'express-session';
-import { EventEmitter } from 'events';
 import passport from 'passport';
+import { RedisStore } from 'connect-redis';
+
 import { PaymentFactory } from './Services/payment/paymentFactory.js';
 import redis from './utils/redis.js';
-import { RedisStore } from 'connect-redis';
+import { getDBStatus } from './Database/database.js';
 
 import {
   helmetConfig,
   corsOptions,
   hppProtection,
   additionalSecurityHeaders,
-  startupGuards
+  startupGuards,
 } from './middleware/security.js';
 
 import { webhookLimiter } from './middleware/rateLimiter.js';
@@ -37,85 +38,78 @@ import adminStatsRoutes from './routes/admin-stats-routes.js';
 import discountAnalyticsRoutes from './routes/discount-analytics-routes.js';
 import recoveryEmailRoutes from './routes/recovery-email-routes.js';
 import seoRoutes from './routes/seo-routes.js';
-import { trackAttribution } from './middleware/attributionMiddleware.js';
-import { sessionMiddleware }  from './middleware/sessionMiddleware.js';
-import { identityMiddleware } from './middleware/identityMiddleware.js';
 import cronRoutes from './routes/cronRoutes.js';
 import analyticsObservabilityRoutes from './routes/analyticsObservabilityRoutes.js';
 import analyticsEventRoutes from './routes/analytics-event-routes.js';
 
-import './config/passport.js';
-
+import { trackAttribution } from './middleware/attributionMiddleware.js';
+import { sessionMiddleware } from './middleware/sessionMiddleware.js';
+import { identityMiddleware } from './middleware/identityMiddleware.js';
 import redirectHandler from './middleware/redirectHandler.js';
 
+import './config/passport.js';
+
 const app = express();
+const isProduction = process.env.NODE_ENV === 'production';
+const isDevelopment = process.env.NODE_ENV === 'development';
 
-/* ================= WEBHOOK ROUTES (MUST BE BEFORE BODY PARSERS) ================= */
+// Render terminates TLS at a proxy. Without this, secure cookies are never set
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
-app.post(
-  '/api/v1/payment/webhook/stripe',
-  webhookLimiter,
-  express.raw({ type: 'application/json' }),
-  async (req, res) => {
-    console.log('>>> Stripe webhook route reached');
-    try {
-      const service = PaymentFactory.getService('stripe');
-      if (!service || typeof service.handleWebhook !== 'function') {
-        console.error('Stripe webhook service unavailable');
-        return res.status(500).json({ message: 'Webhook service unavailable' });
-      }
-      await service.handleWebhook(req, res);
-    } catch (err) {
-      console.error('Stripe webhook error:', err);
-      res.status(500).json({ message: 'Webhook processing failed' });
+/* ================= HEALTH (BEFORE EVERYTHING) ================= */
+// Liveness: point Render's health check here
+app.get('/health', (_req, res) => res.status(200).json({ status: 'ok' }));
+
+// Readiness: for your own monitoring
+app.get('/ready', (_req, res) => {
+  const database = Boolean(getDBStatus().isConnected);
+  const cache = Boolean(redis?.isReady);
+  res.status(database && cache ? 200 : 503).json({ database, cache });
+});
+
+/* ================= WEBHOOKS (MUST BE BEFORE BODY PARSERS) ================= */
+const webhookHandler = (provider) => async (req, res) => {
+  try {
+    const service = PaymentFactory.getService(provider);
+    if (typeof service?.handleWebhook !== 'function') {
+      console.error(`${provider} webhook service unavailable`);
+      return res.status(500).json({ message: 'Webhook service unavailable' });
     }
+    return await service.handleWebhook(req, res);
+  } catch (err) {
+    console.error(`${provider} webhook error:`, err);
+    if (res.headersSent) return undefined;
+    return res.status(500).json({ message: 'Webhook processing failed' });
   }
-);
+};
 
-app.post(
-  '/api/v1/payment/webhook/paystack',
-  webhookLimiter,
-  express.raw({ type: 'application/json' }),
-  async (req, res) => {
-    console.log('>>> Paystack webhook route reached');
-    try {
-      const service = PaymentFactory.getService('paystack');
-      if (!service || typeof service.handleWebhook !== 'function') {
-        console.error('Paystack webhook service unavailable');
-        return res.status(500).json({ message: 'Webhook service unavailable' });
-      }
-      await service.handleWebhook(req, res);
-    } catch (err) {
-      console.error('Paystack webhook error:', err);
-      res.status(500).json({ message: 'Webhook processing failed' });
-    }
-  }
-);
+['stripe', 'paystack', 'flutterwave'].forEach((provider) => {
+  app.post(
+    `/api/v1/payment/webhook/${provider}`,
+    webhookLimiter,
+    express.raw({ type: 'application/json' }),
+    webhookHandler(provider)
+  );
+});
 
-app.post(
-  '/api/v1/payment/webhook/flutterwave',
-  webhookLimiter,
-  express.raw({ type: 'application/json' }),
-  async (req, res) => {
-    console.log('>>> Flutterwave webhook route reached');
-    try {
-      const service = PaymentFactory.getService('flutterwave');
-      if (!service || typeof service.handleWebhook !== 'function') {
-        console.error('Flutterwave webhook service unavailable');
-        return res.status(500).json({ message: 'Webhook service unavailable' });
-      }
-      await service.handleWebhook(req, res);
-    } catch (err) {
-      console.error('Flutterwave webhook error:', err);
-      res.status(500).json({ message: 'Webhook processing failed' });
-    }
-  }
-);
+/* ================= SECURITY HEADERS + CORS ================= */
+// Before the parsers, so 400/413 responses still carry CORS headers
+startupGuards(app);
+app.use(cors(corsOptions));
+app.use(helmetConfig);
+app.use(additionalSecurityHeaders);
 
-/* ================= CORE BODY PARSERS (AFTER WEBHOOKS) ================= */
+/* ================= BODY PARSERS ================= */
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 app.use(cookieParser());
+
+app.use((req, res, next) => {
+  const contentType = req.headers['content-type'] || '';
+  if (contentType.includes('multipart/form-data')) return next();
+  return hppProtection(req, res, next);
+});
 
 /* ================= SESSION ================= */
 app.use(
@@ -123,7 +117,7 @@ app.use(
     store: new RedisStore({
       client: redis,
       prefix: 'epicstore:session:',
-      ttl: 900
+      ttl: 900,
     }),
     secret: process.env.SESSION_SECRET,
     resave: false,
@@ -131,52 +125,37 @@ app.use(
     cookie: {
       maxAge: 1000 * 60 * 15,
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax'
+      secure: isProduction,
+      sameSite: 'lax',
     },
-    name: 'oauth.sid'
+    name: 'oauth.sid',
   })
 );
 
-/* ================= PASSPORT ================= */
 app.use(passport.initialize());
 
 /* ================= REQUEST LOGGING (DEVELOPMENT ONLY) ================= */
-if (process.env.NODE_ENV === 'development') {
-  app.use((req, res, next) => {
+if (isDevelopment) {
+  app.use((req, _res, next) => {
     if (req.method === 'POST' || req.method === 'PUT') {
       console.log('Incoming Request:', {
         method: req.method,
         path: req.originalUrl,
         contentType: req.headers['content-type'],
-        bodyExists: !!req.body,
-        bodyKeys: req.body ? Object.keys(req.body) : []
+        bodyKeys: req.body ? Object.keys(req.body) : [],
       });
     }
     next();
   });
 }
 
-/* ================= SECURITY ================= */
-startupGuards(app);
-app.use(cors(corsOptions));
-app.use(helmetConfig);
-
-app.use((req, res, next) => {
-  const contentType = req.headers['content-type'] || '';
-  if (contentType.includes('multipart/form-data')) {
-    return next();
-  }
-  return hppProtection(req, res, next);
-});
-
-app.use(additionalSecurityHeaders);
-app.use(sessionMiddleware);   // Phase 2 — sets req.sessionId + epicstore_sid cookie
-app.use(identityMiddleware);  // Phase 2 — sets req.anonymousId + epicstore_anon cookie
-app.use(trackAttribution);    // existing — sets req.attribution (must stay last in this group)
+/* ================= TRACKING ================= */
+app.use(sessionMiddleware);   // sets req.sessionId + epicstore_sid cookie
+app.use(identityMiddleware);  // sets req.anonymousId + epicstore_anon cookie
+app.use(trackAttribution);    // sets req.attribution (must stay last in this group)
 
 /* ================= ROUTES ================= */
-app.use('/api/v1/admin/cron', cronRoutes);  // Mount point for cron job routes
+app.use('/api/v1/admin/cron', cronRoutes);
 app.use('/api/v1', userRoutes);
 app.use('/api/v1', productRoutes);
 app.use('/api/v1/oauth', oauthRoutes);
@@ -191,44 +170,46 @@ app.use('/api/v1/receipts', receiptRoutes);
 app.use('/api/v1/wishlist', wishlistRoutes);
 app.use('/api/v1/cart', cartRoutes);
 
-
-
 app.use('/api/v1/shipping', shippingRoutes);
 app.use('/api/v1/discounts', discountRoutes);
 app.use('/api/v1/recovery', recoveryEmailRoutes);
 app.use('/api/v1/checkout', checkoutRoutes);
 app.use('/api/v1', seoRoutes);
 
-app.use('/api/v1/analytics', analyticsEventRoutes); 
+app.use('/api/v1/analytics', analyticsEventRoutes);
 app.use('/api/v1/analytics', analyticsRoutes);
 
 app.use('/api/v1/admin', adminStatsRoutes);
- app.use('/api/v1/admin/analytics', analyticsObservabilityRoutes);
+app.use('/api/v1/admin/analytics', analyticsObservabilityRoutes);
 app.use('/api/v1/discount-analytics', discountAnalyticsRoutes);
 
 app.use(redirectHandler);
 
+/* ================= 404 ================= */
+app.use((_req, res) => {
+  res.status(404).json({ success: false, message: 'Route not found' });
+});
+
 /* ================= ERROR HANDLER ================= */
 app.use((err, req, res, next) => {
+  const statusCode = err.statusCode || err.status || 500;
+
   console.error('ERROR', {
     method: req.method,
-    path: req.originalUrl,
+    path: req.path,
     message: err.message,
-    stack: process.env.NODE_ENV === 'development' ? err.stack : undefined,
-    statusCode: err.statusCode
+    stack: err.stack,
+    statusCode,
   });
 
-  const isDevelopment = process.env.NODE_ENV === 'development';
+  if (res.headersSent) return next(err);
 
-  res.status(err.statusCode || 500).json({
+  const exposeMessage = isDevelopment || (statusCode >= 400 && statusCode < 500);
+
+  return res.status(statusCode).json({
     success: false,
-    message:
-      isDevelopment
-        ? err.message
-        : err.statusCode >= 400 && err.statusCode < 500
-        ? err.message
-        : 'An error occurred',
-    ...(isDevelopment && { stack: err.stack })
+    message: exposeMessage ? err.message : 'An error occurred',
+    ...(isDevelopment && { stack: err.stack }),
   });
 });
 
