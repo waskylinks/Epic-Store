@@ -1,58 +1,41 @@
-/* Empty product results */
 .no-products-container {
-  --np-text:    #111827;
-  --np-muted:   #6b7280;
-  --np-surface: #f3f4f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  
+  .no-products-content {
+    height: 400px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 2rem;
+    text-align: center;
+  }
+  
+  .no-products-icon {
+    font-size: 3rem;
+    color: #666;
+    margin-bottom: 1rem;
+  }
+  
 
-  display: grid;
-  place-items: center;
-  width: 100%;
-  min-width: 0;
-  font-family: 'Plus Jakarta Sans', -apple-system, 'Segoe UI', sans-serif;
+.warning-icon {
+  font-size: 60px;
+  color: #FFA500; /* Orange caution color */
 }
 
-[data-theme="dark"] .no-products-container {
-  --np-text:    #f9fafb;
-  --np-muted:   #9ca3af;
-  --np-surface: #283548;
-}
+  .no-products-title {
+    font-size: 1.25rem;
+    font-weight: 600;
+    color: #333;
+    margin-bottom: 0.5rem;
+  }
+  
+  .no-products-message {
+    color: #666;
+    max-width: 400px;
+  }
 
-.no-products-content {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: min(400px, 60vh);
-  padding: 32px 16px;
-  text-align: center;
-}
-
-.no-products-icon {
-  box-sizing: content-box;
-  margin-bottom: 8px;
-  padding: 16px;
-  border-radius: 50%;
-  background: var(--np-surface);
-  color: var(--np-muted);
-  font-size: 2.5rem;
-}
-
-.no-products-title {
-  margin: 0;
-  color: var(--np-text);
-  font-size: 1.25rem;
-  font-weight: 700;
-}
-
-.no-products-message {
-  max-width: 40ch;
-  margin: 0;
-  color: var(--np-muted);
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
-/* Also usable outside this component */
-.warning-icon { --warning: #d97706; color: var(--warning); font-size: 60px; }
-[data-theme="dark"] .warning-icon { --warning: #f59e0b; }
+  

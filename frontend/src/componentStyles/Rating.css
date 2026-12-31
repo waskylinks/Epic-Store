@@ -1,42 +1,24 @@
-.rating {
-  --rating-empty: #6b7280;
-  --rating-fill: #d97706;
-  display: inline-flex;
-  gap: 2px;
-}
-
-[data-theme="dark"] .rating {
-  --rating-empty: #9ca3af;
-  --rating-fill: #fbbf24;
-}
-
-.rating .star {
-  display: inline-flex;
-  padding: 2px;
-  background: none;
-  border: 0;
-  border-radius: 6px;
-  color: var(--rating-empty);
-  font-size: clamp(1rem, 2.5vw, 1.3rem);
+.star {
+  font-size: clamp(1rem, 2.5vw, 1.3rem); /* responsive size */
   cursor: pointer;
-  transition: color .2s, transform .2s;
+  transition: color 0.3s ease, transform 0.3s ease;
+  color: var(--text-secondary);
+  
 }
 
-.rating .star.filled { color: var(--rating-fill); }
-.rating .star:hover:not(:disabled) { transform: scale(1.15); }
-.rating .star:focus-visible { outline: 2px solid var(--rating-fill); }
-.rating .star:disabled { cursor: default; }
+.star.filled {
+  color: gold; /* golden filled stars */
+}
 
-/* Review count text used beside the stars */
+
+
+.star:hover {
+  transform: scale(1.2);
+  color: gold; /* gold on hover */
+}
+
 .productCardSpan {
-  --rating-muted: #6b7280;
-  margin-left: .5rem;
-  color: var(--rating-muted);
-  font-size: clamp(.75rem, 1.8vw, .9rem);
-}
-
-[data-theme="dark"] .productCardSpan { --rating-muted: #9ca3af; }
-
-@media (prefers-reduced-motion: reduce) {
-  .rating .star { transition: none; }
+  font-size: clamp(0.7rem, 1.8vw, 0.9rem);
+  color: var(--text-secondary);
+  margin-left: 0.5rem;
 }

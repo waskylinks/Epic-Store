@@ -1,64 +1,77 @@
 import React from 'react';
 import '../componentStyles/Pagination.css';
-import { useSelector } from 'react-redux';
+import {useSelector} from 'react-redux';
 
 function Pagination({
-  currentPage,
-  onPageChange,
-  activeClass = 'active',
-  nextPageText = 'Next',
-  previousPageText = 'Previous',
-  firstPageText = '1st',
-  lastPageText = 'Last',
+    currentPage,
+    onPageChange,
+    activeClass = 'active',
+    nextPageText = 'Next',
+    previousPageText = 'Previous',
+    firstPageText = '1st',
+    lastPageText = 'Last'
 }) {
-  const { totalPages, products } = useSelector((state) => state.product);
-  if (products.length === 0 || totalPages <= 1) return null;
 
-  // Up to two pages on each side of the current one
-  const start = Math.max(1, currentPage - 2);
-  const end = Math.min(totalPages, currentPage + 2);
-  const pageNumbers = Array.from({ length: Math.max(0, end - start + 1) }, (_, i) => start + i);
+    const {totalPages, products} = useSelector((state) => state.product);
+    if(products.length === 0 || totalPages <= 1) return null;
 
-  const navButton = (label, page) => (
-    <button type="button" className="pagination-btn" onClick={() => onPageChange(page)}>
-      {label}
-    </button>
-  );
+    //generate page numbers 
+    const getPageNumbers = () => {
+        const pageNumbers = [];
+        const pageWindow = 2;
+        for(let i = Math.max(1, currentPage - pageWindow);
+            i <= Math.min(totalPages, currentPage + pageWindow);
+            i++
+        ) {
+            pageNumbers.push(i)
+        }
+        return pageNumbers;
+    }
 
   return (
-    <nav className="pagination" aria-label="Pagination">
-      {currentPage > 1 && (
-        <>
-          {navButton(firstPageText, 1)}
-          {navButton(previousPageText, currentPage - 1)}
-        </>
-      )}
+    <div className='pagination'>
 
-      <div className="pagination-numbers">
-        {pageNumbers.map((number) => {
-          const isCurrent = number === currentPage;
-          return (
-            <button
-              type="button"
-              key={number}
-              className={`pagination-btn ${isCurrent ? `active ${activeClass}` : ''}`}
-              aria-current={isCurrent ? 'page' : undefined}
-              onClick={() => !isCurrent && onPageChange(number)}
-            >
-              {number}
-            </button>
-          );
-        })}
-      </div>
+        {/* previous and first buttons */}
+        {
+            currentPage > 1 && (
+                <>
+                <button className="pagination-btn" onClick={() => onPageChange(1)} >
+                    {firstPageText}
+                </button>
+                <button className="pagination-btn" onClick={() => onPageChange(currentPage - 1)} >
+                    {previousPageText}
+                </button>
+                </>
+            )
+        }
 
-      {currentPage < totalPages && (
-        <>
-          {navButton(nextPageText, currentPage + 1)}
-          {navButton(lastPageText, totalPages)}
-        </>
-      )}
-    </nav>
-  );
+        {/* Display numbers */}
+        {
+            getPageNumbers().map((number) => (
+                <button className={`pagination-btn ${currentPage === number ? activeClass : ''}` }
+                key={number} 
+                onClick={() => onPageChange(number)}>
+                    {number}
+                </button>
+            ))
+        }
+
+        {/* next and last buttons */}
+        {
+            currentPage < totalPages && (
+                <>
+                <button className="pagination-btn" onClick={() => onPageChange(currentPage + 1)} >
+                    {nextPageText}
+                </button>
+                <button className="pagination-btn" onClick={() => onPageChange(totalPages)} >
+                    {lastPageText}
+                </button>
+                </>
+            )
+        }
+
+    </div>
+  )
 }
 
-export default Pagination;
+export default Pagination
